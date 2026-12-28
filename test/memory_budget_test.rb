@@ -71,4 +71,12 @@ class MemoryBudgetTest < Minitest::Test
     graph.instance_variable_set(:@matrix_cores, false)
     assert_equal File.join(Q::ROOT, 'build/./qwen4_dense_wmma.spv'), graph.shader_path('qwen4_dense_wmma')
   end
+
+  def test_automatic_capacity_is_capped_at_the_default_window
+    wide = Model.new({'qwen4exp.context_length' => 1_048_576},
+                     {'blk.0.weight' => Tensor.new('blk.0.weight', 'F32', [1, (13.06 * GIB).round / 4])})
+    budget32 = (31.86 * GIB).round
+    assert_equal 262_144, Q::MemoryBudget.resolve_capacity(wide, nil, draft: true, budget: budget32)
+    assert_equal 1_048_576, Q::MemoryBudget.resolve_capacity(wide, 1_048_576, budget: budget32)
+  end
 end

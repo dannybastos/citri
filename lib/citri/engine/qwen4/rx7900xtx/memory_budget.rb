@@ -13,6 +13,9 @@ class Citri::Engine::Qwen4::RX7900XTX
     extend self
 
     GIB = 1024.0**3
+    # Default context on the original 24 GiB target; automatic sizing never
+    # exceeds it, while an explicit --context-size may use the model maximum.
+    DEFAULT_CONTEXT = 262_144
     KV_BYTES_PER_TOKEN = 12_145
     RESERVE_BYTES = GIB.round
     MIN_SCRATCH_BYTES = (0.5 * GIB).round
@@ -34,8 +37,12 @@ class Citri::Engine::Qwen4::RX7900XTX
     # Graph#resident_weight_bytes. The PLE/embedding tables stay on the host.
     def weight_bytes(model)
       return 0 unless model
+      blocks = if (arch = model.metadata['general.architecture']) && (count = model.metadata["#{arch}.block_count"])
+                 count - model.metadata.fetch("#{arch}.nextn_predict_layers", 0)
+               end
       model.tensors.each_value.sum do |t|
         next 0 if %w[token_embd.weight per_layer_token_embd.weight].include?(t.name)
+        next 0 if blocks && t.name =~ /\Ablk\.(\d+)\./ && Regexp.last_match(1).to_i >= blocks
         Weights.row_size(t) * t.dims.drop(1).reduce(1, :*)
       end
     end
@@ -46,7 +53,7 @@ class Citri::Engine::Qwen4::RX7900XTX
     end
 
     def candidates(model)
-      maximum = model.metadata.fetch('qwen4exp.context_length')
+      maximum = [model.metadata.fetch('qwen4exp.context_length'), DEFAULT_CONTEXT].min
       powers = []
       value = 1 << (maximum.bit_length - 1)
       while value >= 1024
@@ -58,7 +65,7 @@ class Citri::Engine::Qwen4::RX7900XTX
 
     # Largest supported context that fits with RESERVE_BYTES left over.
     def automatic_capacity(model, draft: false, budget: nil)
-      maximum = model.metadata.fetch('qwen4exp.context_length')
+      maximum = [model.metadata.fetch('qwen4exp.context_length'), DEFAULT_CONTEXT].min
       return maximum unless budget
       candidates(model).find do |capacity|
         required_bytes(model, capacity, draft: draft) <= budget - RESERVE_BYTES
