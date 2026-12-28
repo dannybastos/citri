@@ -73,3 +73,15 @@ build/qwen4_routed_prompt.spv: shaders/qwen4_routed_prompt.comp shaders/tile_dot
 HIPCC ?= hipcc
 build/bench-cu-split: diagnostics/bench_cu_split.hip | build
 	$(HIPCC) -O3 --offload-arch=gfx1100 $< -o $@
+
+# Cooperative-matrix fragment layout probe variants (diagnostics/wmma-layout-probe.c).
+WMMA_PROBES = build/wmma_probe_f16_32.spv build/wmma_probe_i8_32.spv build/wmma_probe_f16_64.spv build/wmma_probe_i8_64.spv
+diagnostics: $(WMMA_PROBES)
+build/wmma_probe_f16_32.spv: diagnostics/shaders/wmma_layout_probe.comp | build
+	glslc --target-env=vulkan1.3 -O -DEMAX=8 $< -o $@
+build/wmma_probe_i8_32.spv: diagnostics/shaders/wmma_layout_probe.comp | build
+	glslc --target-env=vulkan1.3 -O -DEMAX=8 -DI8 $< -o $@
+build/wmma_probe_f16_64.spv: diagnostics/shaders/wmma_layout_probe.comp | build
+	glslc --target-env=vulkan1.3 -O -DEMAX=4 $< -o $@
+build/wmma_probe_i8_64.spv: diagnostics/shaders/wmma_layout_probe.comp | build
+	glslc --target-env=vulkan1.3 -O -DEMAX=4 -DI8 $< -o $@

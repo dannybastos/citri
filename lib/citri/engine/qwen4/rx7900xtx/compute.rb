@@ -107,6 +107,59 @@ class Citri::Engine::Qwen4::RX7900XTX
       raise "Vulkan returned #{status}" unless status.zero?
     end
 
+    # Cooperative matrix fragment layout: 0 = none (use scalar kernels),
+    # 1 = RDNA3/gfx11, 2 = RDNA4/gfx12. CITRON_FORCE_SCALAR=1 opts out of
+    # WMMA on any GPU, for debugging and as the rollback for the RDNA4 port.
+    NATIVE_MATRIX_LAYOUT = method(:native_matrix_layout)
+    NATIVE_PROBE_MATRIX_LAYOUT = method(:native_probe_matrix_layout)
+    NATIVE_DEVICE_VRAM = method(:native_device_vram)
+    NATIVE_PROBE_VRAM_TOTAL = method(:native_probe_vram_total)
+
+    def self.matrix_layout(ctx)
+      return 0 if ENV['CITRON_FORCE_SCALAR'] == '1'
+      NATIVE_MATRIX_LAYOUT.call(ctx)
+    end
+
+    # Before graphs exist, query the selected GPU's fragment layout. The
+    # scheduler needs it while building prompt schedules, before Compute.open.
+    def self.probe_matrix_layout(gpu_index = nil)
+      return 0 if ENV['CITRON_FORCE_SCALAR'] == '1'
+      @matrix_layouts ||= {}
+      @matrix_layouts[gpu_index] ||= begin
+        NATIVE_PROBE_MATRIX_LAYOUT.call(gpu_index)
+      rescue ArgumentError, RuntimeError
+        # No Vulkan device (CPU-only graph diagnostics): keep the RDNA3
+        # schedule; Compute.open will report the device error if it runs.
+        1
+      end
+    end
+
+    def self.vram_override
+      value = ENV['CITRON_VRAM_BUDGET']
+      value && value.match?(/\A[1-9]\d*\z/) ? value.to_i : nil
+    end
+
+    # Total device-local VRAM (all device-local heaps). CITRON_VRAM_BUDGET
+    # overrides it in bytes, for debugging and for testing the sizing policy.
+    def self.device_vram(ctx)
+      vram_override || NATIVE_DEVICE_VRAM.call(ctx)
+    end
+
+    def self.vram_total(gpu_index = nil)
+      override = vram_override
+      return override if override
+      @vram_totals ||= {}
+      @vram_totals[gpu_index] ||= NATIVE_PROBE_VRAM_TOTAL.call(gpu_index)
+    end
+
+    # Family checks shared with src/compute.c's gpu_family().
+    RDNA3_NAMES = /RX 7|PRO W7|NAVI3|GFX11/
+    RDNA4_NAMES = /RX 9|R97|PRO R9|NAVI4|GFX12/
+
+    def self.rdna3?(device_name) = RDNA3_NAMES.match?(device_name.to_s)
+    def self.rdna4?(device_name) = RDNA4_NAMES.match?(device_name.to_s)
+    def self.supported_radeon?(device_name) = rdna3?(device_name) || rdna4?(device_name)
+
     def self.open(bytes, shader, parent: nil, gpu_index: nil, profile_decode: false, host_table_bytes: 0, shared_buffers: 0, workspace_bytes: 0, lifetime: nil)
       raise RangeError unless bytes.between?(1, 2**32 - 1)
       handle = create(bytes, File.binread(shader), parent, profile_decode ? 1 : 0, host_table_bytes, shared_buffers, workspace_bytes, gpu_index)

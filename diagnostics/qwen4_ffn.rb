@@ -1,7 +1,7 @@
 require_relative '../lib/citri/engine/qwen4/rx7900xtx/weights'
 require_relative '../lib/citri/engine/qwen4/rx7900xtx/compute'
 
-module Citri
+class Citri::Engine::Qwen4::RX7900XTX
   # The first Qwen4 block has IQ2_XXS gate/up and IQ3_S down projections.
   # Record either the routed experts alone or the full FFN with a live router.
   class Qwen4FFN
@@ -49,7 +49,7 @@ module Citri
     def run
       Compute.open(@words * 4, File.join(@build, 'moe.spv')) do |ctx, arena|
         name = Compute.device_name(ctx).to_s
-        raise "expected RX 7900 XTX, found #{name}" unless name.include?('7900 XTX')
+        raise "expected an RDNA3 or RDNA4 Radeon, found #{name}" unless Citri::Engine::Qwen4::RX7900XTX::Compute.supported_radeon?(name)
         %w[decode q8_matvec f32_matvec].each do |kernel|
           shader = File.binread(File.join(@build, "#{kernel}.spv"))
           Compute.check(Compute.add_kernel(ctx, shader, shader.bytesize))

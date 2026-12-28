@@ -9,13 +9,29 @@ class Citri::Engine::Qwen4::RX7900XTX
   # the core's.
   class PromptCache < Citri::PromptCache
     def initialize(model, vocab, capacity, draft: nil, looped: nil, langfix: false, gpu_index: nil, sessions: 4, ram_mib: 1024,
-                   storage: :ram, images: nil)
+                   storage: :ram, images: nil, vram_budget: nil)
       super(capacity, sessions: sessions, ram_mib: ram_mib, storage: storage)
       @images = images
       @looped = Weights.loop_adapter(looped) if looped
       @looped_name = looped
       @langfix = langfix
       @model, @vocab, @draft, @gpu_index = model, vocab, draft, gpu_index
+      @vram_budget = vram_budget || (model ? MemoryBudget.vram_budget(gpu_index) : nil)
+      # Draft block width/confidence for the served speculative path. The stdin
+      # --dflash2-width flag cannot reach --listen, so the server reads it here.
+      # Falls back to the historical defaults (8 / 0.35) on anything invalid.
+      @draft_width = begin
+        w = Integer(ENV['CITRON_DFLASH2_WIDTH'], 10)
+        [2, 4, 8].include?(w) ? w : 8
+      rescue ArgumentError, TypeError
+        8
+      end
+      @draft_confidence = begin
+        c = Float(ENV['CITRON_DFLASH2_CONFIDENCE'])
+        (c && c >= 0 && c <= 1) ? c : 0.35
+      rescue ArgumentError, TypeError
+        0.35
+      end
     end
 
     # What a saved session (Citri::PromptCache#save_session) depends on: the
@@ -61,7 +77,8 @@ class Citri::Engine::Qwen4::RX7900XTX
       # Parking and the new graphs need the session's K/V back first.
       restore_text(nil)
       # Record the long-prompt schedules once; the same graphs accept short tails.
-      batch = Qwen4.prefill_batch(looped: @looped)
+      batch = Qwen4.prefill_batch(looped: @looped, model: @model, capacity: @capacity,
+                                  draft: !!@draft, gpu_index: @gpu_index, budget: @vram_budget)
       candidates = sampling.greedy_throughout? ? 1 : sampling.top_k
       key = [batch,candidates,sampling.presence_penalty,sampling.repetition_penalty]
       return if key == @configuration
@@ -171,8 +188,8 @@ class Citri::Engine::Qwen4::RX7900XTX
       timings&.finish_prompt
       if @drafter
         adaptive = DFlash2::AdaptiveWindow.new if sampling.greedy_throughout?
-        _,_,drafted,accepted, = DFlash2.decode(@target,@drafter,@vocab,token,limit,@capacity,8,sampling,rng,
-                                               Random.new(seed ^ 0x85ebca6b),0.35,adaptive,&emit)
+        _,_,drafted,accepted, = DFlash2.decode(@target,@drafter,@vocab,token,limit,@capacity,@draft_width,sampling,rng,
+                                               Random.new(seed ^ 0x85ebca6b),@draft_confidence,adaptive,&emit)
         timings&.record_drafts(drafted,accepted)
       else
         limit.times do |i|

@@ -4,6 +4,9 @@
 typedef struct Compute Compute;
 typedef struct CitriRegion CitriRegion;
 int citri_vram_available(int gpu_index, uint64_t *bytes, char error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128]);
+int citri_probe_vram_total(int gpu_index, uint64_t *bytes, char error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128]);
+int citri_probe_matrix_layout(int gpu_index, char error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128]);
+uint64_t citri_device_vram(Compute *c);
 int citri_region_create(Compute *c, uint64_t bytes, CitriRegion **out);
 void citri_region_free(CitriRegion *r);
 int citri_region_release(CitriRegion *r);
@@ -46,6 +49,7 @@ int citri_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t len
 uint32_t citri_mapped_bytes(Compute *c);
 void *citri_mapped(Compute *c);
 const char *citri_device_name(Compute *c);
+int citri_matrix_layout(Compute *c);
 void citri_dispatch(Compute *c, const uint32_t params[4], uint32_t groups);
 void citri_record_grid(Compute *c, uint32_t kernel, const uint32_t params[16], uint32_t groups, uint32_t batch, uint32_t depth);
 void citri_record_grid_unjoined(Compute *c, uint32_t kernel, const uint32_t params[16], uint32_t groups, uint32_t batch, uint32_t depth);

@@ -242,13 +242,13 @@ class Citri::Engine::Qwen4::RX7900XTX
       raise ArgumentError, 'invalid context' unless capacity.between?(1,model.metadata.fetch('qwen4exp.context_length'))
       raise ArgumentError, 'invalid candidate count' unless candidates.between?(1,64)
       layers = model.metadata.fetch('qwen4exp.block_count')-model.metadata.fetch('qwen4exp.nextn_predict_layers')
-      options = {split_ffn: split_ffn, prompt_cache_layer: layers-1}
+      options = {split_ffn: split_ffn, prompt_cache_layer: layers-1, gpu_index: gpu_index}
       if ordinary
         groups = Qwen4CompletionGraph.groups(model,0...layers,capacity,batch,looped:looped,**options)
-        groups << Qwen4.new(model,[],capacity,logits:true,langfix:langfix,candidates:candidates,sampling:sampling)
+        groups << Qwen4.new(model,[],capacity,logits:true,langfix:langfix,candidates:candidates,sampling:sampling,gpu_index:gpu_index)
       else
         groups = Qwen4VerifierGraph.groups(model,0...layers,capacity,batch,taps:taps,looped:looped,device_features:device_features,**options)
-        groups << Qwen4VerifierGraph.new(model,[],capacity,batch:8,logits:true,langfix:langfix,candidates:candidates,sampling:sampling)
+        groups << Qwen4VerifierGraph.new(model,[],capacity,batch:8,logits:true,langfix:langfix,candidates:candidates,sampling:sampling,gpu_index:gpu_index)
       end
       embedding = Qwen4Embedding.new(model)
       lifetime&.defer { embedding.close }

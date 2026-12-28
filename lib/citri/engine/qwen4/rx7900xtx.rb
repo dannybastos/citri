@@ -1,5 +1,6 @@
 require_relative 'rx7900xtx/base'
 require_relative 'rx7900xtx/core'
+require_relative 'rx7900xtx/memory_budget'
 require_relative 'rx7900xtx/models'
 require_relative 'rx7900xtx/chat'
 require_relative 'rx7900xtx/prompt_cache'
@@ -10,8 +11,8 @@ class Citri::Engine::Qwen4::RX7900XTX
   def self.valid_options
     {
       '-m, --model SPEC' => "#{Models::PRESETS.keys.join(' or ')}, downloaded from the Hugging Face Hub, or the first shard of a local GGUF (default #{Models::DEFAULT})",
-      '--context-size N' => 'Context capacity in tokens (default 262144)',
-      '--gpu INDEX' => 'Vulkan GPU index (default: an RX 7900 XTX, else another RDNA3 Radeon)',
+      '--context-size N' => 'Context capacity in tokens (default: largest that fits in GPU VRAM; 262144 on 24 GiB cards)',
+      '--gpu INDEX' => 'Vulkan GPU index (default: an RX 7900 XTX, else another RDNA3 or RDNA4 Radeon)',
       '--draft FILE' => 'Use this Q8_0 or BF16 DFlash2 drafter (default: the preset\'s, gufo-org\'s BF16)',
       '--disable-draft' => 'Decode without a drafter',
       '--mmproj FILE' => 'Accept images, encoded with this vision projector GGUF (default: the preset\'s)',
@@ -39,12 +40,12 @@ class Citri::Engine::Qwen4::RX7900XTX
 
   # Options arrive as strings from the command line; Ruby callers may pass
   # numbers and symbols.
-  def initialize(model: Models::DEFAULT, context_size: 262_144, gpu: nil, draft: nil, vision: nil, mmproj: nil, looped: nil, langfix: false, model_id: nil,
+  def initialize(model: Models::DEFAULT, context_size: nil, gpu: nil, draft: nil, vision: nil, mmproj: nil, looped: nil, langfix: false, model_id: nil,
                  max_output_tokens: nil, seed: nil, reasoning: Sampling::DEFAULT_EFFORT, temperature: nil, reasoning_temperature: nil,
                  top_p: nil, top_k: nil, min_p: nil, presence_penalty: nil, repetition_penalty: nil,
                  cache_sessions: 4, cache_storage: :ram, cache_size: 4096)
-    @context_size = integer('context-size', context_size)
-    raise ArgumentError, 'context-size must be positive' unless @context_size.positive?
+    requested_context = context_size.nil? ? nil : integer('context-size', context_size)
+    raise ArgumentError, 'context-size must be positive' if requested_context && !requested_context.positive?
     raise ArgumentError, 'draft must be a file, enabled or disabled' unless [nil, true, false].include?(draft) || draft.is_a?(String)
     raise ArgumentError, 'vision must be enabled or disabled' unless [nil, true, false].include?(vision)
     model, draft, mmproj = Models.resolve(model, draft, vision, mmproj)
@@ -70,7 +71,11 @@ class Citri::Engine::Qwen4::RX7900XTX
     @reasoning = reasoning
     @defaults = Sampling.new(reasoning: reasoning, draft: draft, **@sampling_options)
     @model = GGUF.new(model)
+    Generation.validate_model(@model, requested_context) if requested_context
+    @context_size = MemoryBudget.resolve_capacity(@model, requested_context, draft: !!draft, gpu_index: gpu_index,
+                                                  warn: requested_context.nil?)
     Generation.validate_model(@model, @context_size)
+    @vram_budget = MemoryBudget.vram_budget(gpu_index)
     @model_id = model_id || @model.metadata.fetch('general.name', File.basename(model, '.gguf'))
     @draft = draft
     @vocab = Vocab.open(model)
@@ -80,7 +85,7 @@ class Citri::Engine::Qwen4::RX7900XTX
     @tool_start, @tool_end = %w[<tool_call> </tool_call>].map { |s| Vocab.tokens(@vocab,s).fetch(0) }
     @images = Images.new(mmproj,@vocab,@model.metadata.fetch('qwen4exp.embedding_length')) if mmproj
     @cache = PromptCache.new(@model,@vocab,@context_size,draft:draft,looped:looped,langfix:langfix,gpu_index:gpu_index,
-                             sessions:sessions,ram_mib:budget,storage:storage,images:@images)
+                             sessions:sessions,ram_mib:budget,storage:storage,images:@images,vram_budget:@vram_budget)
     @cache.allocate(@defaults)
     if @images && (room = @cache.room_for_images) < @images.gpu_bytes
       @vision_off = "images are off: the image encoder needs #{@images.gpu_bytes / 2**20} MiB of GPU memory and " \

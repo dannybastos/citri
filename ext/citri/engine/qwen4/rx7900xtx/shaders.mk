@@ -287,3 +287,36 @@ build/qwen4_small_wmma.spv: shaders/qwen4_dense_wmma.comp shaders/qwen4_matrix_h
 all: build/qwen4_loop.spv
 build/qwen4_loop.spv: shaders/qwen4_loop.comp | build
 	glslc --target-env=vulkan1.3 -O $< -o $@
+
+# RDNA4 variants of the accumulator-indexed WMMA kernels: same sources and
+# flags as the rules above, plus -DRDNA4_ACC for the gfx12 fragment layout
+# measured by diagnostics/wmma-layout-probe. graph.rb selects them per device
+# (matrix_layout 2); gfx11 keeps build/ and build/workspace/ byte-identical.
+# scores_matrix and sparse_* hand-build A/B operands (16 elements per lane on
+# gfx11, 8 on gfx12) and need their own verified port before joining this list.
+RDNA4_WMAA = qwen4_dense_wmma qwen4_small_wmma qwen4_backbone_wmma qwen4_hc_wmma \
+    qwen4_routed_wmma qwen4_iq4_matrix_prompt qwen4_q8_matrix_prompt
+all: $(addprefix build/rdna4/,$(addsuffix .spv,$(RDNA4_WMAA)))
+all: $(addprefix build/workspace/rdna4/,$(addsuffix .spv,$(RDNA4_WMAA)))
+
+build/rdna4/qwen4_dense_wmma.spv: shaders/qwen4_dense_wmma.comp shaders/qwen4_matrix_half.glsl shaders/wmma_layout.glsl shaders/private_words.glsl | build
+	@mkdir -p $(@D)
+	glslc --target-env=vulkan1.3 -O -DRDNA4_ACC $< -o $@
+build/rdna4/qwen4_small_wmma.spv: shaders/qwen4_dense_wmma.comp shaders/qwen4_matrix_half.glsl shaders/wmma_layout.glsl shaders/private_words.glsl | build
+	@mkdir -p $(@D)
+	glslc --target-env=vulkan1.3 -O -DSMALL_TILE -DRDNA4_ACC $< -o $@
+build/rdna4/qwen4_backbone_wmma.spv: shaders/qwen4_dense_wmma.comp shaders/qwen4_matrix_half.glsl shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/wmma_layout.glsl shaders/private_words.glsl | build
+	@mkdir -p $(@D)
+	glslc --target-env=vulkan1.3 -O -DCOMPACT_BACKBONE -DRDNA4_ACC $< -o $@
+build/rdna4/qwen4_hc_wmma.spv: shaders/qwen4_dense_wmma.comp shaders/wmma_layout.glsl shaders/private_words.glsl | build
+	@mkdir -p $(@D)
+	glslc --target-env=vulkan1.3 -O -DFUSE_HC -DRDNA4_ACC $< -o $@
+build/rdna4/qwen4_routed_wmma.spv: shaders/qwen4_routed_wmma.comp shaders/qwen4_matrix_half.glsl shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/wmma_layout.glsl shaders/private_words.glsl | build
+	@mkdir -p $(@D)
+	glslc --target-env=vulkan1.3 -O -DRDNA4_ACC $< -o $@
+build/rdna4/qwen4_iq4_matrix_prompt.spv: shaders/qwen4_iq4_matrix_prompt.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/wmma_layout.glsl shaders/private_words.glsl | build
+	@mkdir -p $(@D)
+	glslc --target-env=vulkan1.3 -O -DRDNA4_ACC $< -o $@
+build/rdna4/qwen4_q8_matrix_prompt.spv: shaders/qwen4_iq4_matrix_prompt.comp shaders/tile_dot.glsl shaders/compact_dot.glsl shaders/wmma_layout.glsl shaders/private_words.glsl | build
+	@mkdir -p $(@D)
+	glslc --target-env=vulkan1.3 -O -DMATRIX_FORMAT=G_Q8 -DRDNA4_ACC $< -o $@

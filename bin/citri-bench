@@ -108,7 +108,7 @@ parser = OptionParser.new do |o|
   o.on('--adaptive-window', 'Alias for --dflash2 adaptive') { options[:dflash2] = 'adaptive' }
   o.on('--prefill-batch N', '--batch N', Integer, 'Override the prompt batch width') { |v| options[:batch] = v }
   o.on('--label NAME', 'Save stdout as NAME.txt and stderr as NAME.log in build/iterate') { |v| options[:label] = v }
-  o.on('--vram', 'Sample the RX 7900 XTX board-wide VRAM counter during the run') { options[:vram] = true }
+  o.on('--vram', 'Sample the AMD Radeon board-wide VRAM counter during the run') { options[:vram] = true }
   o.on('--expect FILE', 'Require generated output to match FILE byte for byte (requires --label)') { |v| options[:expect] = File.expand_path(v) }
   o.on('-h', '--help') { puts o; exit }
 end
@@ -162,8 +162,18 @@ prompt = case name
          else File.expand_path(name)
          end
 env = {}
-# llama.cpp comparison processes use their own Vulkan device selection.
-env['MESA_VK_DEVICE_SELECT'] = '1002:744c!' if %w[llama llama-dflash].include?(mode)
+# llama.cpp comparison processes use their own Vulkan device selection. On a
+# machine with an RX 7900 XTX keep selecting it explicitly; other RDNA cards
+# use Mesa's default (the hardcoded 1002:744c would match no device there).
+amd_cards = Dir.glob('/sys/class/drm/card[0-9]*/device').select do |dev|
+  vendor = File.join(dev, 'vendor')
+  File.readable?(vendor) && File.read(vendor).strip == '0x1002'
+end
+matching = amd_cards.compact.find do |dev|
+  device = File.join(dev, 'device')
+  File.readable?(device) && File.read(device).strip == '0x744c'
+end
+env['MESA_VK_DEVICE_SELECT'] = '1002:744c!' if matching && %w[llama llama-dflash].include?(mode)
 env['CITRI_FETCH_THREADS'] = options[:fetch_threads] if options[:fetch_threads]
 context_size = options.fetch(:context_size, frozen ? 65_536 : 262_144)
 temperature = options.fetch(:temperature, frozen ? 0 : 1)
@@ -278,13 +288,31 @@ files = [options[:model],prompt,options[:expect]]
 files << draft if draft
 files.compact.each { |f| abort "Missing file #{f}" unless File.file?(f) }
 if options[:vram]
-  card = Dir.glob('/sys/class/drm/card*/device/device').find do |path|
-    path.match?(%r{/card[0-9]+/device/device$}) && File.read(path).strip == '0x744c'
+  def card_vram_total(dev)
+    path = File.join(dev, 'mem_info_vram_total')
+    File.readable?(path) ? Integer(File.read(path)) : 0
   end
-  abort 'RX 7900 XTX VRAM counter unavailable' unless card
-  counter = File.join(File.dirname(card),'mem_info_vram_used')
-  total = Integer(File.read(File.join(File.dirname(card),'mem_info_vram_total')))
+  def card_name(dev)
+    names = [
+      File.join(dev, 'product_name'),
+      File.join(dev, 'uevent')
+    ]
+    if File.readable?(names[0])
+      File.read(names[0]).strip
+    elsif File.readable?(names[1])
+      prefix = dev.match(%r{/(card[0-9]+)/device\z}) ? Regexp.last_match[1] : dev
+      pci = File.read(names[1])[/^PCI_ID=(\S+)/, 1]
+      "AMD Radeon #{prefix} (#{pci || 'PCI'})"
+    else
+      dev
+    end
+  end
+  card = amd_cards.compact.max_by { |dev| card_vram_total(dev) }
+  abort 'AMD Radeon VRAM counter unavailable (no /sys/class/drm card with vendor 0x1002)' unless card
+  counter = File.join(card, 'mem_info_vram_used')
+  total = card_vram_total(card)
   baseline = peak = Integer(File.read(counter))
+  name = card_name(card)
   sampler = Thread.new do
     loop do
       peak = [peak,Integer(File.read(counter))].max
@@ -294,8 +322,8 @@ if options[:vram]
   at_exit do
     sampler.kill.join
     gib = 1024.0**3
-    warn 'RX 7900 XTX board VRAM, sampled every 50 ms: %.3f GiB baseline, %.3f GiB peak, %.3f GiB increase, %.3f GiB total' %
-      [baseline/gib,peak/gib,(peak-baseline)/gib,total/gib]
+    warn '%s board VRAM, sampled every 50 ms: %.3f GiB baseline, %.3f GiB peak, %.3f GiB increase, %.3f GiB total' %
+      [name,baseline/gib,peak/gib,(peak-baseline)/gib,total/gib]
   end
 end
 

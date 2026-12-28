@@ -4,7 +4,7 @@
 
 # Citri for Qwen4 on RX 7900 XTX
 
-This engine is designed for long contexts and agentic work on a single Radeon RX 7900 XTX. It targets Qwen4-35B-A3B in the GSQ-RCO-IQ3_XXS quantization and defaults to a **256K-token context** (262,144 tokens shared by the prompt and response). Other RDNA3 cards are supported, provided that they have enough memory.
+This engine is designed for long contexts and agentic work on a single Radeon RX 7900 XTX. It targets Qwen4-35B-A3B in the GSQ-RCO-IQ3_XXS quantization and defaults to a **256K-token context** (262,144 tokens shared by the prompt and response) on 24 GiB cards. Other RDNA3 cards and RDNA4 cards (such as the Radeon AI PRO R9700) are supported, provided that they have enough memory; on 16 GiB cards the context and prefill batch are sized automatically to fit.
 
 At commit `595609a`, Citri achieved the following throughput (tokens/s) with 65,024-token prompts in its default 256K window.
 
@@ -86,6 +86,23 @@ Without `--listen`, Citri reads a prompt from stdin, sends it as one user messag
 ```sh
 echo 'What is the purpose of HTTP caching?' | citri -e Qwen4/RX7900XTX
 ```
+
+## RDNA4, 16 GiB cards and memory sizing
+
+The engine accepts RDNA3 and RDNA4 Radeons by family (`RX 7`/`PRO W7`/`NAVI3`/`GFX11`, and `RX 9`/`R97`/`PRO R9`/`NAVI4`/`GFX12`), preferring a 7900 XTX, then another discrete GPU, then an integrated one. Matrix support is decided at runtime from `vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR`: RDNA4 qualifies for WMMA when it exposes 16×16×16 `f16→f32` and `s8→s32` shapes (gfx1201 does).
+
+The kernels that index accumulator fragments by hand (`qwen4_dense_wmma` and its `_small`/`_backbone`/`_hc` variants, `qwen4_routed_wmma`, `qwen4_iq4_matrix_prompt`/`_q8`) are compiled as `-DRDNA4_ACC` variants for the gfx12 fragment layout (row `e + 8*(lane/16)` instead of `2*e + lane/16`; measured with `diagnostics/wmma-layout-probe`). `prompt_attention` and `qwen4_delta_wave` only load/store whole tiles, so the driver maps them on both layouts unchanged. `qwen4_scores_matrix` and the `qwen4_sparse_*` kernels hand-build A/B fragments at 16 elements/lane on gfx11 (8 on gfx12); until that port lands they use their scalar fallbacks on RDNA4. RDNA3 binaries stay byte-identical.
+
+On cards with less than 24 GiB the engine detects total device-local VRAM before building graphs: an omitted `--context-size` selects the largest power-of-two context that fits with a 1 GiB reserve (e.g. 32,768 tokens with the drafter on 16 GiB), an explicit `--context-size` that does not fit fails early with the weights + KV accounting and a suggestion, and `Qwen4.prefill_batch` picks the largest power-of-two prompt batch (up to 4096, or 128 with `--looped`) whose layout fits (256–512 rows on 16 GiB; 4096 on 24 GiB). `CITRON_VRAM_BUDGET` (bytes) overrides the detected total for debugging and testing. On 24 GiB cards the previous 262,144-token / 4096-row choices are unchanged.
+
+Environment knobs:
+
+- `CITRON_FORCE_SCALAR=1` — route every dispatch to the scalar kernels (rollback/debug path; no matrix cores).
+- `CITRON_PREFILL_BATCH=<N>` — cap the wide-prefill width (rounded down to a supported power of two; only ever lowers it). On a GPU that also drives the desktop, a long server prompt in one submission can exceed the amdgpu preemption window and trip a ring reset; `256` was confirmed stable on the R9700 with an agent-sized prompt.
+- `CITRON_DFLASH2_WIDTH=<2|4|8>` and `CITRON_DFLASH2_CONFIDENCE=<0..1>` — served speculative width and cutoff.
+- `CITRON_VRAM_BUDGET=<bytes>` — override the VRAM total used by the automatic sizing.
+
+Hardware facts, measurements and the RDNA4 phase log are in [`rdna4-port-analysis.md`](rdna4-port-analysis.md) and [`R9700-PLAN.md`](R9700-PLAN.md); the 16 GiB RX 7800 XT plan is [`RX7800XT-PLAN.md`](RX7800XT-PLAN.md). Build with `rake compile`; it also emits `build/rdna4/` and `build/workspace/rdna4/`.
 
 ## Frequently Asked Questions
 

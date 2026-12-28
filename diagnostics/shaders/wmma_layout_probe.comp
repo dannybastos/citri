@@ -1,0 +1,67 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+#ifdef I8
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#else
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
+
+// Cooperative-matrix fragment-layout probe. Memory holds four 16x16 operands:
+// Apos[row,col]=row*16+col, Aid, Bid and Bpos[row,col]=row*16+col. Mode 0
+// multiplies Apos*Bid so the A fragment and the accumulator fragment both
+// carry positional codes; mode 1 flips to Aid*Bpos to code the B fragment.
+// Each lane dumps the raw indexed elements of operand and accumulator, so the
+// host derives lane,element -> row,col for this device and wave size. EMAX is
+// the elements-per-lane the variant compiles for: 256 / subgroupSize.
+
+#ifndef EMAX
+#define EMAX 8
+#endif
+
+layout(local_size_x_id=0) in;
+layout(constant_id=0) const uint subgroup_size=32;
+
+#ifdef I8
+layout(std430,binding=0) readonly buffer Operands { int8_t v[]; };
+#else
+layout(std430,binding=0) readonly buffer Operands { float16_t v[]; };
+#endif
+layout(std430,binding=1) writeonly buffer Dump { uint words[]; };
+layout(push_constant) uniform Params { uint mode; } p;
+
+void main() {
+    uint lane=gl_SubgroupInvocationID;
+#ifdef I8
+    coopmat<int8_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA> a;
+    coopmat<int8_t,gl_ScopeSubgroup,16,16,gl_MatrixUseB> b;
+    coopmat<int,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>
+        c=coopmat<int,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>(0);
+    coopMatLoad(a,v,p.mode==0 ? 0 : 256,16,gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(b,v,p.mode==0 ? 512 : 768,16,gl_CooperativeMatrixLayoutColumnMajor);
+#else
+    coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA> a;
+    coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseB> b;
+    coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>
+        c=coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>(0.0);
+    coopMatLoad(a,v,p.mode==0 ? 0 : 256,16,gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(b,v,p.mode==0 ? 512 : 768,16,gl_CooperativeMatrixLayoutColumnMajor);
+#endif
+    c=coopMatMulAdd(a,b,c);
+    // words layout: [fragment][lane][EMAX]; fragment 0=C, 1=A, 2=B
+    // values arrive as row*16+col (int8: plus 128 baked into memory codes)
+    uint stride=subgroup_size*EMAX;
+    [[unroll]] for(uint e=0;e<EMAX;e++) {
+#ifdef I8
+        words[lane*EMAX+e]=uint(c[e]+128);
+        words[stride+lane*EMAX+e]=uint(int(a[e])+128);
+        words[2*stride+lane*EMAX+e]=uint(int(b[e])+128);
+#else
+        words[lane*EMAX+e]=floatBitsToUint(c[e]);
+        words[stride+lane*EMAX+e]=floatBitsToUint(float(a[e]));
+        words[2*stride+lane*EMAX+e]=floatBitsToUint(float(b[e]));
+#endif
+    }
+}

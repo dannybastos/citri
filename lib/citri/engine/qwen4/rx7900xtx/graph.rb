@@ -11,11 +11,21 @@ class Citri::Engine::Qwen4::RX7900XTX
     attr_writer :storage_bytes
     protected attr_reader :weights
 
-    def initialize(model, layers, capacity, logits: false, greedy: false, batch: 1, owner: nil, start: 0)
+    def initialize(model, layers, capacity, logits: false, greedy: false, batch: 1, owner: nil, start: 0,
+                   matrix_layout: nil, gpu_index: nil)
       @model = model
       @owner, @region_start = owner, start
       @words = start
       @batch = batch
+      # Fragment layout of the active GPU, known before the prompt schedule is
+      # built: 0 (or CITRON_FORCE_SCALAR) routes every dispatch site to its
+      # scalar kernel; 1 = gfx11, 2 = gfx12. @matrix_operands covers kernels
+      # that hand-build A/B fragments (16 elements/lane on gfx11, 8 on gfx12):
+      # gfx11 only for now. gfx12 WMMA matched scalar byte for byte at prefill
+      # batches 128, 256 and 512.
+      @matrix_layout = matrix_layout || Compute.probe_matrix_layout(gpu_index)
+      @matrix_cores = @matrix_layout != 0
+      @matrix_operands = @matrix_layout == 1
       @strides = {}
       @temporary = {}
       @next_temporary = TEMP_BASE
@@ -83,9 +93,22 @@ class Citri::Engine::Qwen4::RX7900XTX
 
     attr_accessor :workspace_bytes
 
+    # Kernels that index accumulator fragments manually, whose -DRDNA4_ACC
+    # builds live in build[/workspace]/rdna4 (shaders.mk). scores/sparse hand
+    # build operands and wait for their own verified RDNA4 port; prompt_attention
+    # only loads/stores tiles, so the driver maps it correctly on both layouts.
+    RDNA4_WMAA = %w[
+      qwen4_dense_wmma qwen4_small_wmma qwen4_backbone_wmma qwen4_hc_wmma
+      qwen4_routed_wmma qwen4_iq4_matrix_prompt qwen4_q8_matrix_prompt
+    ].freeze
+
     def shader_path(name)
-      dir = workspace_bytes && name != 'qwen4_loop' ? 'workspace' : '.'
-      File.join(ROOT, "build/#{dir}/#{name}.spv")
+      rdna4 = @matrix_layout == 2 && @matrix_cores && RDNA4_WMAA.include?(name)
+      if workspace_bytes && name != 'qwen4_loop'
+        File.join(ROOT, "build/workspace#{'/rdna4' if rdna4}/#{name}.spv")
+      else
+        File.join(ROOT, "build/#{rdna4 ? 'rdna4' : '.'}/#{name}.spv")
+      end
     end
 
     # The arena's K/V caches as words first and count, each on whole pages, so
@@ -98,6 +121,7 @@ class Citri::Engine::Qwen4::RX7900XTX
       Compute.open(arena_bytes, paths.shift, parent: previous&.first, gpu_index: gpu_index, workspace_bytes: workspace_bytes || 0, lifetime: lifetime) do |ctx, arena|
         @ctx = ctx
         name = Compute.device_name(ctx).to_s
+        @matrix_layout = Compute.matrix_layout(ctx) if @matrix_layout.nil?
         masks = workspace_masks if workspace_bytes
         set_masks = ->(id) { Compute.workspace_masks(ctx,*masks.fetch(id,[0,0])) } if masks
         paths.each_with_index do |path,i|
@@ -398,7 +422,7 @@ class Citri::Engine::Qwen4::RX7900XTX
       # shrink the attention batch without shrinking the matrix multiply batch.
       stride = heads * tiles * (dim + 2)
       slots = (32 * 1024**2 / (stride * 4)).clamp(1, @batch)
-      matrix_prompt = selected.zero? && dim == 256 && @batch % 16 == 0 && @capacity >= 1024
+      matrix_prompt = @matrix_cores && selected.zero? && dim == 256 && @batch % 16 == 0 && @capacity >= 1024
       partial = attention_workspace(stride,slots)
       @strides[partial] = stride
       @partial_slots[partial] = slots

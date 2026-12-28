@@ -57,8 +57,14 @@ int main(int argc, char **argv) {
     if (std::getenv("CITRI_REFERENCE_VULKAN")) {
         ggml_backend_load_all();
         devices[0] = ggml_backend_dev_by_name("Vulkan0");
-        if (!devices[0] || !std::strstr(ggml_backend_dev_description(devices[0]), "7900 XTX")) {
-            std::fprintf(stderr, "reference requires an RX 7900 XTX as Vulkan0\n");
+        static const char *const families[] = {"RX 7", "PRO W7", "NAVI3", "GFX11", "RX 9", "R97", "PRO R9", "NAVI4", "GFX12"};
+        bool supported = false;
+        if (devices[0]) {
+            const char *description = ggml_backend_dev_description(devices[0]);
+            for (const char *name : families) supported = supported || std::strstr(description, name) != nullptr;
+        }
+        if (!supported) {
+            std::fprintf(stderr, "reference requires an RDNA3 or RDNA4 Radeon as Vulkan0\n");
             return 1;
         }
         mp.devices = devices;

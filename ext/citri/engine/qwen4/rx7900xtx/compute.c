@@ -187,6 +187,30 @@ static VALUE r_device_name(VALUE self, VALUE ctx) {
     return rb_str_new_cstr(citri_device_name(gpu(ctx)));
 }
 
+static VALUE r_matrix_layout(VALUE self, VALUE ctx) {
+    return INT2NUM(citri_matrix_layout(gpu(ctx)));
+}
+
+static VALUE r_device_vram(VALUE self, VALUE ctx) {
+    return ULL2NUM(citri_device_vram(gpu(ctx)));
+}
+
+static VALUE r_probe_matrix_layout(VALUE self, VALUE index) {
+    char error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128];
+    int layout = citri_probe_matrix_layout(NIL_P(index) ? -1 : NUM2INT(index), error);
+    if (*error) rb_raise(rb_eArgError, "%s", error);
+    return INT2NUM(layout);
+}
+
+static VALUE r_probe_vram_total(VALUE self, VALUE index) {
+    char error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128];
+    uint64_t bytes;
+    int status = citri_probe_vram_total(NIL_P(index) ? -1 : NUM2INT(index), &bytes, error);
+    if (*error) rb_raise(rb_eArgError, "%s", error);
+    if (status) rb_raise(rb_eRuntimeError, "Vulkan returned %d", status);
+    return ULL2NUM(bytes);
+}
+
 static VALUE r_host_table_offset(VALUE self, VALUE ctx) {
     return UINT2NUM(citri_host_table_offset(gpu(ctx)));
 }
@@ -451,6 +475,10 @@ void citri_init_compute(VALUE citri) {
     rb_define_singleton_method(mod, "run_target", run_target, 6);
     rb_define_singleton_method(mod, "workspace_masks", r_workspace_masks, 3);
     rb_define_singleton_method(mod, "device_name", r_device_name, 1);
+    rb_define_singleton_method(mod, "native_matrix_layout", r_matrix_layout, 1);
+    rb_define_singleton_method(mod, "native_device_vram", r_device_vram, 1);
+    rb_define_singleton_method(mod, "native_probe_matrix_layout", r_probe_matrix_layout, 1);
+    rb_define_singleton_method(mod, "native_probe_vram_total", r_probe_vram_total, 1);
     rb_define_singleton_method(mod, "host_table_offset", r_host_table_offset, 1);
     rb_define_singleton_method(mod, "upload_region", r_upload_region, 3);
     rb_define_singleton_method(mod, "upload", r_upload, 1);

@@ -23,6 +23,9 @@ struct CitriRegion {
  * and records its dispatch sequence once, then updates inputs and replays it. */
 struct Compute {
     int owns_device, wave32, sparse;
+    /* Cooperative matrix fragment layout: 0 = none (scalar kernels),
+     * 1 = RDNA3/gfx11 (2*e+lane/16 rows), 2 = RDNA4/gfx12 (e+8*(lane/16)). */
+    int matrix_layout;
     CitriMode profile_mode, recording_mode;
     VkInstance instance;
     VkDevice device;
@@ -201,19 +204,75 @@ fail:
     return rc;
 }
 
-/* Citri's matrix kernels are written for the RDNA3 fragment layout (RDNA4
- * lays fragments out differently, #5). Product names identify RDNA3 under any
- * driver; RADV also names the chip (NAVI3x, or GFX11xx for integrated GPUs). */
-static int rdna3(const VkPhysicalDeviceProperties *props) {
-    static const char *const names[] = {"RX 7", "PRO W7", "NAVI3", "GFX11"};
+/* Citri's manually indexed matrix kernels are written per generation: RDNA4
+ * lays accumulator fragments out differently from RDNA3 (#5), so acceptance
+ * needs the family, not just "a Radeon". Product names identify the family
+ * under any driver; RADV also names the chip (NAVI3x/GFX11x, NAVI4x/GFX12x).
+ * "R97" and "PRO R9" avoid matching GCN-era R9 cards that bare "R9" hits. */
+static int gpu_family(const VkPhysicalDeviceProperties *props) {
+    static const char *const third[] = {"RX 7", "PRO W7", "NAVI3", "GFX11"};
+    static const char *const fourth[] = {"RX 9", "R97", "PRO R9", "NAVI4", "GFX12"};
     if (props->vendorID != 0x1002) return 0;
-    for (size_t i = 0; i < sizeof(names)/sizeof(*names); ++i)
-        if (strstr(props->deviceName, names[i])) return 1;
+    for (size_t i = 0; i < sizeof(third)/sizeof(*third); ++i)
+        if (strstr(props->deviceName, third[i])) return 3;
+    for (size_t i = 0; i < sizeof(fourth)/sizeof(*fourth); ++i)
+        if (strstr(props->deviceName, fourth[i])) return 4;
     return 0;
 }
 
-/* The GPU at index, or else the most preferred RDNA3 Radeon: an RX 7900 XTX
- * (the target), then another discrete GPU, then an integrated one. */
+/* The RDNA4 kernels index s8 and f16 fragments at 16x16x16; the driver only
+ * qualifies that choice by listing both shapes. gfx11 keeps its long-standing
+ * assumption untouched. */
+static int coopmat_shapes_ready(VkInstance instance, VkPhysicalDevice gpu) {
+    PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR get =
+        (PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)
+        vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
+    if (!get) return 0;
+    uint32_t count = 0;
+    if (get(gpu, &count, NULL) != VK_SUCCESS || !count) return 0;
+    VkCooperativeMatrixPropertiesKHR *rows = calloc(count, sizeof(*rows));
+    if (!rows) return 0;
+    for (uint32_t i = 0; i < count; ++i) rows[i].sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+    int ready = 0;
+    if (get(gpu, &count, rows) == VK_SUCCESS) {
+        int f16 = 0, s8 = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (rows[i].MSize != 16 || rows[i].NSize != 16 || rows[i].KSize != 16) continue;
+            if (rows[i].AType == VK_COMPONENT_TYPE_FLOAT16_KHR && rows[i].BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                rows[i].CType == VK_COMPONENT_TYPE_FLOAT32_KHR && rows[i].ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR) f16 = 1;
+            if (rows[i].AType == VK_COMPONENT_TYPE_SINT8_KHR && rows[i].BType == VK_COMPONENT_TYPE_SINT8_KHR &&
+                rows[i].CType == VK_COMPONENT_TYPE_SINT32_KHR && rows[i].ResultType == VK_COMPONENT_TYPE_SINT32_KHR) s8 = 1;
+        }
+        ready = f16 && s8;
+    }
+    free(rows);
+    return ready;
+}
+
+/* A physical device's cooperative-matrix feature, queried the same way
+ * citri_create enables it. */
+static int cooperative_features(VkInstance instance, VkPhysicalDevice gpu) {
+    (void)instance;
+    VkPhysicalDeviceVulkan13Features v13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR matrix = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+    VkPhysicalDeviceVulkan12Features v12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &matrix};
+    VkPhysicalDeviceVulkan11Features v11 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = &v12};
+    VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &v13};
+    v13.pNext = &v11;
+    vkGetPhysicalDeviceFeatures2(gpu, &features);
+    return matrix.cooperativeMatrix && v12.shaderFloat16 && v11.storageBuffer16BitAccess;
+}
+
+static int device_matrix_layout(VkInstance instance, VkPhysicalDevice gpu, const VkPhysicalDeviceProperties *props) {
+    int family = gpu_family(props);
+    if (!family || !cooperative_features(instance, gpu)) return 0;
+    if (family == 3) return 1;
+    return coopmat_shapes_ready(instance, gpu) ? 2 : 0;
+}
+
+/* The GPU at index, or else the most preferred RDNA3/RDNA4 Radeon: an RX 7900
+ * XTX (the target), then another discrete GPU, then an integrated one. */
 static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu,
                            VkPhysicalDeviceProperties *props, char *error) {
     uint32_t count = 0;
@@ -228,10 +287,10 @@ static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu
         if (index >= 0 && i != (uint32_t)index) continue;
         VkPhysicalDeviceProperties p;
         vkGetPhysicalDeviceProperties(devices[i], &p);
-        if (!rdna3(&p)) {
+        if (!gpu_family(&p)) {
             if (index >= 0)
                 snprintf(error, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128,
-                         "Vulkan GPU %u is %s. Citri requires an RDNA3 Radeon.", i, p.deviceName);
+                         "Vulkan GPU %u is %s. Citri requires an RDNA3 or RDNA4 Radeon.", i, p.deviceName);
             continue;
         }
         int rank = strstr(p.deviceName, "7900 XTX") ? 0 : p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 1 : 2;
@@ -248,12 +307,60 @@ static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu
         if (index >= 0)
             snprintf(error, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128, "Vulkan GPU index %d was not found", index);
         else
-            strcpy(error, "No RDNA3 Radeon is visible to Vulkan");
+            strcpy(error, "No RDNA3 or RDNA4 Radeon is visible to Vulkan");
     }
     return VK_ERROR_INITIALIZATION_FAILED;
 }
 
+/* Total VRAM in the device-local heaps, the same convention as the usable
+ * figure quoted in benchmark.md (15.98 GiB on a 16 GiB card). */
+static uint64_t device_local_vram(VkPhysicalDevice gpu) {
+    VkPhysicalDeviceMemoryProperties mem;
+    vkGetPhysicalDeviceMemoryProperties(gpu, &mem);
+    uint64_t total = 0;
+    for (uint32_t h = 0; h < mem.memoryHeapCount; ++h)
+        if (mem.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+            total += mem.memoryHeaps[h].size;
+    return total;
+}
 
+/* Probe before any arena exists: which cooperative-matrix layout the GPU at
+ * gpu_index uses (0 scalar, 1 RDNA3, 2 RDNA4), for scheduling decisions that
+ * have to be made before the graphs are built. */
+int citri_probe_matrix_layout(int gpu_index, char error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128]) {
+    error[0] = 0;
+    VkInstance instance;
+    VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3};
+    VkInstanceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
+    VkResult rc = vkCreateInstance(&info, NULL, &instance);
+    if (rc != VK_SUCCESS) {
+        snprintf(error, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128, "Vulkan instance creation failed (%d)", rc);
+        return 0;
+    }
+    VkPhysicalDevice gpu;
+    VkPhysicalDeviceProperties props;
+    rc = select_gpu(instance, gpu_index, &gpu, &props, error);
+    int layout = rc == VK_SUCCESS ? device_matrix_layout(instance, gpu, &props) : 0;
+    vkDestroyInstance(instance, NULL);
+    return layout;
+}
+
+/* Total device-local VRAM of the selected GPU before an arena exists. */
+int citri_probe_vram_total(int gpu_index, uint64_t *bytes, char error[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE + 128]) {
+    error[0] = 0;
+    *bytes = 0;
+    VkInstance instance;
+    VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3};
+    VkInstanceCreateInfo info = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
+    VkResult rc = vkCreateInstance(&info, NULL, &instance);
+    if (rc != VK_SUCCESS) return rc;
+    VkPhysicalDevice gpu;
+    VkPhysicalDeviceProperties props;
+    rc = select_gpu(instance, gpu_index, &gpu, &props, error);
+    if (rc == VK_SUCCESS) *bytes = device_local_vram(gpu);
+    vkDestroyInstance(instance, NULL);
+    return rc;
+}
 
 /* The device-local memory this process may still allocate on the GPU that
  * citri_create would pick (the memory budget less this process's usage, in
@@ -301,6 +408,7 @@ int citri_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t len
         c->device = parent->device;
         c->wave32 = parent->wave32;
         c->sparse = parent->sparse;
+        c->matrix_layout = parent->matrix_layout;
         c->queue = parent->queue;
         family = parent->family;
         timestamps = parent->timestamp_ns > 0;
@@ -369,6 +477,10 @@ int citri_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t len
             .enabledExtensionCount = cooperative ? 1u : 0u, .ppEnabledExtensionNames = extensions};
         CHECK(vkCreateDevice(gpu, &di, NULL, &c->device));
         vkGetDeviceQueue(c->device, family, 0, &c->queue);
+        if (cooperative) {
+            int matrix_family = gpu_family(&props);
+            c->matrix_layout = matrix_family == 4 ? (coopmat_shapes_ready(c->instance, c->gpu) ? 2 : 0) : 1;
+        }
     }
     c->family = family;
     if (bytes > props.limits.maxStorageBufferRange) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
@@ -460,6 +572,8 @@ fail:
 uint32_t citri_mapped_bytes(Compute *c) { return c->mapped_bytes; }
 void *citri_mapped(Compute *c) { return c->mapped; }
 const char *citri_device_name(Compute *c) { return c->name; }
+int citri_matrix_layout(Compute *c) { return c->matrix_layout; }
+uint64_t citri_device_vram(Compute *c) { return device_local_vram(c->gpu); }
 
 static void barrier(Compute *c, VkPipelineStageFlags dst, VkAccessFlags access) {
     VkMemoryBarrier b = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,

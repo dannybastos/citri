@@ -15,8 +15,11 @@ static double ggml_matvec_median(int type, int cols, int rows, const void *weigh
     char device[256] = {};
     if (!ggml_backend_vk_reg() || ggml_backend_vk_get_device_count() == 0) return -1;
     ggml_backend_vk_get_device_description(0, device, sizeof(device));
-    if (!strstr(device, "7900 XTX")) {
-        std::fprintf(stderr, "expected RX 7900 XTX, GGML selected %s\n", device);
+    static const char *const families[] = {"RX 7", "PRO W7", "NAVI3", "GFX11", "RX 9", "R97", "PRO R9", "NAVI4", "GFX12"};
+    bool supported = false;
+    for (const char *name : families) supported = supported || std::strstr(device, name) != nullptr;
+    if (!supported) {
+        std::fprintf(stderr, "expected an RDNA3 or RDNA4 Radeon, GGML selected %s\n", device);
         return -1;
     }
     auto backend = ggml_backend_vk_init(0);

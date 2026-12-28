@@ -76,7 +76,7 @@ class Citri::Engine::Qwen4::RX7900XTX
           prompt_op(0, groups, convolve, 0, @batch)
           commit = [20,args[1],args[3],args[5],@position,@batch,stride]
           @prompt_dispatches << [0, commit.pack('L*').ljust(64, "\0"), groups, 1]
-        elsif kernel.zero? && args[0] == 2 && args[10] == 128 && (@batch >= 64 || @capacity >= 1024)
+        elsif kernel.zero? && args[0] == 2 && args[10] == 128 && @matrix_cores && (@batch >= 64 || @capacity >= 1024)
           schedule_delta(args, groups)
         elsif kernel >= KERNELS.size
           schedule_projection(kernel, groups, args)

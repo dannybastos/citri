@@ -1,6 +1,7 @@
 require_relative 'base'
 require_relative 'qwen4_prompt_graph'
 require_relative 'dflash2'
+require_relative 'memory_budget'
 
 class Citri::Engine::Qwen4::RX7900XTX
   module Generation
@@ -12,7 +13,10 @@ class Citri::Engine::Qwen4::RX7900XTX
       sampling ||= Sampling.for_prompt(text, draft: draft, **sampling_options)
       start = clock
       model = GGUF.new(path)
-      capacity = context_size || 262_144
+      requested = context_size && Integer(context_size)
+      validate_model(model, requested) if requested
+      capacity = MemoryBudget.resolve_capacity(model, requested, draft: !!draft, gpu_index: gpu_index,
+                                               warn: requested.nil?)
       validate_model(model, capacity)
       vocab = Vocab.open(path)
       ids = Vocab.tokens(vocab, sampling.format_prompt(text))
@@ -51,7 +55,8 @@ class Citri::Engine::Qwen4::RX7900XTX
       raise ArgumentError, "prompt has #{ids.size} tokens but the context holds #{capacity}" if available.negative?
       return if available.zero?
       limit = [limit || capacity, available].min
-      batch = prefill_batch || Qwen4.prefill_batch(looped: looped)
+      batch = prefill_batch || Qwen4.prefill_batch(looped: looped, model: model, capacity: capacity,
+                                                    draft: !!draft, gpu_index: gpu_index)
       looped = Weights.loop_adapter(looped) if looped
       if draft
         speculative(model, vocab, ids, limit, draft, sampling, capacity, batch, seed, langfix: langfix, gpu_index: gpu_index, looped: looped, width: width, confidence: confidence, adaptive: adaptive, &emit)
@@ -86,11 +91,11 @@ class Citri::Engine::Qwen4::RX7900XTX
     def ordinary(model, vocab, ids, limit, start, sampling, capacity, batch, seed, langfix:, gpu_index:, looped:)
       layers = model.metadata.fetch('qwen4exp.block_count') - model.metadata.fetch('qwen4exp.nextn_predict_layers')
       embedding = Qwen4Embedding.new(model)
-      graphs = Qwen4CompletionGraph.groups(model,0...layers,capacity,batch,looped:looped,prompt_cache_layer:layers-1)
+      graphs = Qwen4CompletionGraph.groups(model,0...layers,capacity,batch,looped:looped,prompt_cache_layer:layers-1,gpu_index:gpu_index)
       greedy = sampling.greedy_throughout?
       top_k = sampling.top_k
       rng = Random.new(seed)
-      graphs << Qwen4.new(model, [], capacity, logits: true, langfix: langfix, greedy: greedy, candidates: greedy ? 0 : top_k, sampling: sampling)
+      graphs << Qwen4.new(model, [], capacity, logits: true, langfix: langfix, greedy: greedy, candidates: greedy ? 0 : top_k, sampling: sampling, gpu_index: gpu_index)
       phase = LangFixPhase.new(vocab,ids) if langfix
       with_groups(graphs, gpu_index) do |active|
         chain = active.map { |_,ctx,_| ctx }

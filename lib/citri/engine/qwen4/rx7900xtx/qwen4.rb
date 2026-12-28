@@ -1,5 +1,6 @@
 require_relative 'base'
 require_relative 'graph'
+require_relative 'memory_budget'
 require_relative 'sampling'
 require_relative 'langfix'
 require_relative 'images'
@@ -21,9 +22,23 @@ class Citri::Engine::Qwen4::RX7900XTX
     # Prompt batch rows, the same for every model and decoder. The three-pass
     # adapter's two extra passes keep their own K/V and recurrent state; it
     # keeps 128 rows, which leave the most memory free at a 256K context.
+    # With a model and capacity, MemoryBudget lowers this to the largest
+    # power-of-two width whose layout fits the GPU's VRAM.
     PREFILL_BATCH = 4096
     LOOPED_PREFILL_BATCH = 128
-    def self.prefill_batch(looped: nil) = looped ? LOOPED_PREFILL_BATCH : PREFILL_BATCH
+    def self.prefill_batch(looped: nil, model: nil, capacity: nil, draft: false, gpu_index: nil, budget: nil)
+      cap = looped ? LOOPED_PREFILL_BATCH : PREFILL_BATCH
+      batch = if model && capacity
+                MemoryBudget.prefill_batch(model: model, capacity: capacity, cap: cap, draft: draft,
+                                           gpu_index: gpu_index, budget: budget)
+              else
+                cap
+              end
+      if (env_cap = MemoryBudget.env_prefill_cap) && env_cap < batch
+        batch = env_cap
+      end
+      batch
+    end
 
     def initialize(*args, candidates: 0, langfix: false, sampling: nil, batch: 1, checkpoints: true, prompt_cache_layer: nil, split_ffn: ENV.key?('CITRI_SPLIT_FFN'), **kwargs)
       # Each batch is a prefill mode: 2^n rows, n from 0 to Compute::SUBTYPES-1.
@@ -317,7 +332,7 @@ class Citri::Engine::Qwen4::RX7900XTX
           return
         end
       end
-      if kernel.zero? && args.first==22 && first.zero? && count%128==0 && (mix=@prefill_mix[args[2]])
+      if @matrix_cores && kernel.zero? && args.first==22 && first.zero? && count%128==0 && (mix=@prefill_mix[args[2]])
         weight,quantized = mix
         params = [args[1],quantized,args[3],256,weight,0,0,0,0,8192]
         @prompt_dispatches << [prompt_kernel('qwen4_hc_wmma'),params.pack('L*').ljust(64,"\0"),64,count/128]
@@ -360,7 +375,7 @@ class Citri::Engine::Qwen4::RX7900XTX
         _,score_groups,score_args = grid
         (first...first+count).step(slots) do |start|
           n = [slots,first+count-start].min
-          if n >= 32 || (@shared_scratch && @saving_prefix && n.between?(2,8))
+          if (@matrix_operands && n >= 32) || (@shared_scratch && @saving_prefix && n.between?(2,8))
             _,query,pooled,_,position,keep = score_args
             params = [query+start*512,pooled,scores,position+start,keep,@strides.fetch(scores),n]
             shader,rows = n >= 32 ? ['qwen4_scores_matrix',16] : ['qwen4_scores_short',8]
@@ -383,13 +398,13 @@ class Citri::Engine::Qwen4::RX7900XTX
       q, k, v, scratch, last, dim, kvheads, repeats, tiles, selected = args
       return super unless @batch >= 32 && @sparse && dim == 256 && repeats % 8 == 0 && tiles <= 132 && merge.first == 13
       heads = kvheads * repeats
-      if repeats == 8 && @batch >= 512
+      if @matrix_operands && repeats == 8 && @batch >= 512
         # Independent tokens supply enough work to finish each K/V head in one group.
         params = [q,k,v,merge[3],last,selected,merge[2],heads,kvheads,@strides.fetch(selected)]
         @prompt_dispatches << [prompt_kernel('qwen4_sparse_gated'),params.pack('L*').ljust(64,"\0"),[1,kvheads],@batch]
         return
       end
-      if repeats == 8 && @batch >= 64
+      if @matrix_operands && repeats == 8 && @batch >= 64
         splits = (tiles+7)/8
         stride = heads*splits*258
         slots = [@batch,@strides.fetch(scratch)*@partial_slots.fetch(scratch)/stride].min
@@ -620,7 +635,7 @@ class Citri::Engine::Qwen4::RX7900XTX
           return
         end
         # The hyperconnection has 256 low-rank channels and four injection gates.
-        if (@batch%64).zero? && first==TILES.fetch('Q8_0').first &&
+        if @matrix_cores && (@batch%64).zero? && first==TILES.fetch('Q8_0').first &&
            second.zero? && args[3]==8192 && args[9]==260
           @prompt_dispatches << [prompt_kernel('qwen4_small_wmma'),args.pack('L16'),4,@batch/64]
           tail = args.dup
@@ -628,12 +643,12 @@ class Citri::Engine::Qwen4::RX7900XTX
           @prompt_dispatches << [prompt_kernel('qwen4_projection_prompt',[first,second]),tail.pack('L16'),1,@batch/16]
           return
         end
-        if (@batch%128).zero? && (first & 255) == TILES.fetch('Q8_0').first &&
+        if @matrix_cores && (@batch%128).zero? && (first & 255) == TILES.fetch('Q8_0').first &&
            second.zero? && args[9]>=2048 && (args[9]%128).zero? && (args[3]%64).zero?
           @prompt_dispatches << [prompt_kernel('qwen4_dense_wmma'),args.pack('L16'),args[9]/128,@batch/128]
           return
         end
-        if (@batch % 128).zero? && second.zero? && BACKBONE_MATRIX_FORMATS.include?(first) &&
+        if @matrix_cores && (@batch % 128).zero? && second.zero? && BACKBONE_MATRIX_FORMATS.include?(first) &&
            [2048, 4096].include?(args[3]) && args[9] >= 2048 && (args[9] % 128).zero?
           tile = prompt_kernel('qwen4_backbone_wmma', [first, second])
           @prompt_dispatches << [tile, args.pack('L16'), args[9]/128, @batch/128]
@@ -648,7 +663,7 @@ class Citri::Engine::Qwen4::RX7900XTX
           @prompt_dispatches << [transpose,address,grid,1]
           return
         end
-        if @batch >= 64 && (@batch % 64).zero? && second.zero? && args[3] == 2048 && args[9] >= 8192 && (args[9] % 64).zero?
+        if @matrix_cores && @batch >= 64 && (@batch % 64).zero? && second.zero? && args[3] == 2048 && args[9] >= 8192 && (args[9] % 64).zero?
           shader = case first
                    when TILES.fetch('IQ4_XS').first then 'qwen4_iq4_matrix_prompt'
                    when TILES.fetch('Q8_0').first then 'qwen4_q8_matrix_prompt' if @shared_scratch
@@ -700,7 +715,7 @@ class Citri::Engine::Qwen4::RX7900XTX
         if segmented
           args = args.dup
           args[15] = @expert_order
-          if @matrix_expert_formats.include?(first & 255) && (second.zero? || @routed_quant.key?(args[2]))
+          if @matrix_cores && @matrix_expert_formats.include?(first & 255) && (second.zero? || @routed_quant.key?(args[2]))
             args[6] = @routed_quant.fetch(args[2]) unless second.zero?
             projection = prompt_kernel('qwen4_routed_wmma',[first,second])
             @prompt_dispatches << [projection,args.pack('L16'),args[9]/64,segments]
@@ -843,7 +858,10 @@ class Citri::Engine::Qwen4::RX7900XTX
       mixed = alloc(@emb)
       record(0, (@emb+63)/64, 22, normalized, gates, mixed, @emb, streams)
       if !head && rank==256 && streams==4 && @emb==2048 && up[1].type=='Q8_0'
-        if @batch >= 128
+        # The 128-wide prefill mix is consumed by qwen4_hc_wmma; schedule_
+        # projection skips the ordinary dispatch whenever the key is present,
+        # so registering it while the WMMA branch is gated off would drop it.
+        if @matrix_cores && @batch >= 128
           low_q = @quantized.fetch(low)
           @prefill_mix[gates] = [up.first,low_q]
           tensor = weight("#{down_name}.weight")[1]
