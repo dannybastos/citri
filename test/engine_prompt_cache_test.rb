@@ -1,0 +1,210 @@
+require 'minitest/autorun'
+require 'minitest/mock'
+require_relative '../lib/citri/engine/qwen4/rx7900xtx/prompt_cache'
+
+class PromptCacheTest < Minitest::Test
+  # Model the distinction between position-indexed attention rows and recurrent
+  # state, which can rewind only to a saved boundary.
+  class Target
+    attr_reader :tokens
+    def initialize
+      @tokens, @rows = [], []
+    end
+    def position = @tokens.size
+    def state_bytes = 16
+    def kv_bytes(n) = 8*n
+    def snapshot = position
+    def rewind(n,state)
+      raise 'wrong checkpoint' unless (state || 0) == n
+      @tokens.slice!(n..)
+      raise 'wrong attention rows' unless @rows.first(n) == @tokens
+    end
+    def prefill(ids)
+      n = position
+      @rows[n,ids.size] = ids
+      @tokens.concat(ids)
+      yield n,ids.size
+    end
+    def transfer_kv(n, data, stored_tokens=nil)
+      if stored_tokens
+        @rows = data.first(n)
+      else
+        data.concat(@rows.first(n))
+      end
+    end
+  end
+
+  def setup
+    @sampling = Citri::Engine::Qwen4::RX7900XTX::Sampling.new
+  end
+
+  def test_prefill_batch_is_the_same_for_every_model
+    assert_equal 4096, Citri::Engine::Qwen4::RX7900XTX::Qwen4.prefill_batch
+    assert_equal 128, Citri::Engine::Qwen4::RX7900XTX::Qwen4.prefill_batch(looped: true)
+  end
+
+  def test_batches_are_powers_of_two
+    [0,3,768,8192].each do |batch|
+      error = assert_raises(ArgumentError) { Citri::Engine::Qwen4::RX7900XTX::Qwen4.new(nil,[],1,batch:batch) }
+      assert_match(/power of two/, error.message)
+    end
+  end
+
+  def test_vulkan_kv_chunks
+    skip unless ENV['CITRI_VULKAN_MODEL'] && defined?(Citri::Engine::Qwen4::RX7900XTX::Compute::Context)
+    vk = Citri::Engine::Qwen4::RX7900XTX::Compute
+    io = Citri::SpillFile.open
+    vk.open(4096,File.expand_path('../build/prepare.spv',__dir__)) do |ctx,arena|
+      # A final partial chunk and a nonzero file offset exercise both cursors.
+      bytes = (1..37).to_a.pack('L*')
+      arena[0,bytes.size] = bytes
+      vk.check(vk.upload(ctx))
+      vk::TransferArena.new(ctx,[[0,16]])
+      vk.transfer_kv(ctx,0,0,64,bytes.size,io.fileno,11,false)
+      assert_equal bytes,io.pread(bytes.size,11)
+      vk.transfer_kv(ctx,512,0,64,bytes.size,io.fileno,11,true)
+      assert_equal bytes,vk.transfer_kv(ctx,512,0,64,bytes.size,nil,nil,false)
+      io.truncate(11+bytes.size-1)
+      assert_raises(IOError) { vk.transfer_kv(ctx,512,0,64,bytes.size,io.fileno,11,true) }
+    end
+  ensure
+    io&.close
+  end
+
+  def test_vulkan_session_restore
+    path = ENV['CITRI_VULKAN_MODEL']
+    skip unless path && defined?(Citri::Engine::Qwen4::RX7900XTX::Compute::Context)
+    [:file,:ram].each do |storage|
+      c = Citri::Engine::Qwen4::RX7900XTX::PromptCache.new(Citri::Engine::Qwen4::RX7900XTX::GGUF.new(path),nil,4096,sessions:2,storage:storage)
+      # Exercise a full prompt batch and a tail before switching sessions.
+      a = Array.new(69) { |i| 100+i }
+      assert_equal 0,warm(c,a,'a')
+      target = c.instance_variable_get(:@target)
+      expected = [a.last,3].map { |id| target.step(id) }
+      assert_equal 0,warm(c,a.reverse,'b')
+      kv = c.instance_variable_get(:@parked).first.kv
+      if storage == :file
+        assert_kind_of File,kv
+        assert_equal target.kv_bytes(a.size+1),kv.size
+        refute File.exist?(kv.path)
+      else
+        assert_kind_of Array,kv
+        assert_nil c.instance_variable_get(:@spill)
+      end
+      # First restore a shorter prefix, then the live end of the sequence.
+      assert_equal a.size-1,warm(c,a,'a')
+      assert_equal expected.first,target.step(a.last)
+      assert_equal a.size-1,warm(c,a.reverse,'b')
+      assert_equal a.size,warm(c,a+[3],'a')
+      assert_equal expected.last,target.step(3)
+    ensure
+      c&.close
+    end
+  end
+
+  def test_tails_split_any_remainder
+    graph = Citri::Engine::Qwen4::RX7900XTX::Qwen4PromptGraph
+    [4096,2048].each do |batch|
+      modes = graph.tail_modes(batch)
+      widths, slots = modes.transpose
+      assert_equal widths.uniq.sort.reverse, widths
+      assert_equal slots.uniq, slots
+      mode = Citri::Engine::Qwen4::RX7900XTX::Compute::Mode
+      assert_equal widths.map { |w| mode.prefill(w) }, slots
+      # Largest first, each at most once, leaves at most one token for the
+      # one-row schedule.
+      (0...batch).each do |n|
+        assert_operator widths.reduce(n) { |left,w| left >= w ? left-w : left }, :<=, 1
+      end
+    end
+  end
+
+  # Checkpoints thin out with distance from the tail. The kept set stays valid
+  # as the tail advances, so a dropped position is never needed again, and a
+  # rewind of d tokens re-prefills at most max(SPACING, GROWTH*d) tokens.
+  def test_checkpoints_thin_out_geometrically_from_the_tail
+    spacing = Citri::Engine::Qwen4::RX7900XTX::PromptCache::SPACING
+    growth = Citri::Engine::Qwen4::RX7900XTX::PromptCache::GROWTH
+    thin = Citri::Engine::Qwen4::RX7900XTX::PromptCache.method(:thin_checkpoints)
+    {32 => 12, 128 => 16}.each do |blocks,limit|
+      set = []
+      tails = (1..blocks).flat_map { |i| [i*spacing-1234, i*spacing] }
+      tails.each do |tail|
+        kept = thin.(set,tail)
+        assert_empty kept - set
+        set = kept << tail
+        # Every later tail accepts the current set without changes.
+        assert_equal set - [tail], thin.(set - [tail],tail) if tail == tails.last
+      end
+      tail = tails.last
+      assert_operator set.size, :<=, limit
+      (spacing...tail).step(997) do |r|
+        nearest = ([0] + set.select { |n| n <= r }).max
+        assert_operator r-nearest, :<=, [spacing, growth*(tail-r)].max
+      end
+    end
+  end
+
+  def with_cache(sessions: 4, ram_mib: 8192)
+    cache = Citri::Engine::Qwen4::RX7900XTX::PromptCache.new(nil,nil,32768,sessions:sessions,ram_mib:ram_mib)
+    open = ->(*, **, &ready) { ready.call(Target.new) }
+    Citri::Engine::Qwen4::RX7900XTX::Qwen4Verifier.stub(:open, open) { yield cache }
+  ensure
+    cache.close
+  end
+
+  def warm(cache, ids, key=nil, reuse:true)
+    cache.generate(ids,0,sampling:@sampling,seed:1,reuse:reuse,key:key)
+    cache.cached_tokens
+  end
+
+  def test_four_sessions_restore_exact_rows_and_evict_the_least_recently_used
+    with_cache do |cache|
+      %w[A B C D].each { |k| assert_equal 0,warm(cache,[1,k,3],k) }
+      assert_equal 2,warm(cache,[1,'A',9],'A')
+      assert_equal 0,warm(cache,[1,'E',3],'E')
+      assert_equal 2,warm(cache,[1,'C',3],'C')
+      assert_equal 0,warm(cache,[1,'B',3],'B')
+    end
+  end
+
+  def test_branch_uses_valid_checkpoint_and_discards_abandoned_suffix
+    with_cache do |cache|
+      ids = (0...17000).to_a
+      assert_equal 0,warm(cache,ids)
+      edit = ids.dup
+      edit[12000] = -1
+      assert_equal 8192,warm(cache,edit)
+      assert_equal edit.size-1,warm(cache,edit)
+      assert_equal 0,warm(cache,edit,reuse:false)
+    end
+  end
+
+  def test_zero_host_budget_retains_only_live_state
+    with_cache(ram_mib:0) do |cache|
+      assert_equal 0,warm(cache,[1,2,3],'A')
+      assert_equal 2,warm(cache,[1,2,3,4],'A')
+      assert_equal 0,warm(cache,[1,2,3],'B')
+      assert_equal 0,warm(cache,[1,2,3],'A')
+    end
+  end
+
+  def test_parked_sessions_share_one_host_budget
+    with_cache(ram_mib:1) do |cache|
+      ids = Array.new(27000,7)
+      %w[A B C D].each { |key| assert_equal 0,warm(cache,ids,key) }
+      assert_equal ids.size-1,warm(cache,ids,'C')
+      assert_equal 0,warm(cache,ids,'A')
+    end
+  end
+
+  def test_automatic_restore_and_model_graph_change
+    with_cache do |cache|
+      assert_equal 0,warm(cache,[1,2,3,4])
+      assert_equal 0,warm(cache,[5,6,7,8])
+      assert_equal 3,warm(cache,[1,2,3,9])
+      @sampling = Citri::Engine::Qwen4::RX7900XTX::Sampling.new(temperature:0.5,top_k:4)
+      assert_equal 3,warm(cache,[1,2,3,4])
+    end
+  end
+end
