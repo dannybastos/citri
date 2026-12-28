@@ -37,7 +37,7 @@ module Citri
     Request = Struct.new(:chat, :data, :sampling, :seed, :stops, :reuse, :cache_key, keyword_init: true)
 
     class Timings
-      attr_reader :predicted_n
+      attr_reader :predicted_n, :processed, :cache_n
       # Called with llama.cpp's prompt_progress fields during prefill.
       attr_accessor :on_progress
 
@@ -211,8 +211,34 @@ module Citri
     # The requests that run.
     def running = @running || CREATE.synchronize { @running ||= Semaphore.new(parallel) }
 
-    # The one slot, for saving, whatever parallel is.
-    def slots = [{id: 0, is_processing: running.busy?, n_ctx: context_size}]
+    LIVE = Mutex.new
+    private_constant :LIVE
+
+    # The running request's live counters for /slots. One at a time: the
+    # engines here run parallel 1; more parallelism would need per-slot state.
+    def register_live(timings, id, prompt)
+      LIVE.synchronize { @live = {timings: timings, id: id, prompt: prompt} }
+    end
+
+    def clear_live(id)
+      LIVE.synchronize { @live = nil if @live && @live[:id] == id }
+    end
+
+    # The one slot, for saving, whatever parallel is. While a request runs,
+    # its live counters join it under llama-server's field names, so a monitor
+    # can poll tokens/s from /slots alone.
+    def slots
+      slot = {id: 0, is_processing: running.busy?, n_ctx: context_size}
+      live = LIVE.synchronize { @live }
+      if live
+        t = live[:timings]
+        slot.merge!(n_prompt_tokens: live[:prompt],
+                    n_prompt_tokens_processed: t.processed,
+                    n_prompt_tokens_cache: t.cache_n || 0,
+                    next_token: [{n_decoded: t.predicted_n}])
+      end
+      [slot]
+    end
 
     # llama-server's slot actions: save writes the live session to a file of
     # the session directory, and restore makes a saved one the live session.
@@ -315,7 +341,12 @@ module Citri
               observed.call(field, value)
             end
           end
-          reason, = running.synchronize { complete(prepared, request, limit, timings, &emit) }
+          reason, = running.synchronize do
+            # Register inside the semaphore: the counters must belong to the
+            # request that holds the slot, not one still waiting behind it.
+            register_live(timings, id, prompt_tokens)
+            complete(prepared, request, limit, timings, &emit)
+          end
           stats = timings.to_h
           warn format("citri %s: prefill %d tokens (%.2f tok/s), %d cached; decode %d tokens (%.2f tok/s)",
                       id, stats[:prompt_n], stats[:prompt_per_second], stats[:cache_n],
@@ -331,6 +362,7 @@ module Citri
           error = e.class.name
           raise
         ensure
+          clear_live(id)
           notify(:finish, id: id, finish: finish, usage: usage, timings: (timings.to_h rescue nil), error: error) if @observers
         end
       end
