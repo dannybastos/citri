@@ -297,9 +297,10 @@ class Citri::Engine::Qwen4::RX7900XTX
       offset
     end
 
-    # Page-aligned at both ends (4 KiB, the sparse binding page), and listed
-    # in kv_ranges.
-    KV_PAGE = 1024
+    # Page-aligned at both ends and listed in kv_ranges. RADV on RDNA4
+    # reports a 64 KiB sparse binding alignment (gfx11 accepts it too), so
+    # use the larger common page to keep K/V ranges bindable in a region.
+    KV_PAGE = 16_384
     def reserve_kv(words)
       @words = (@words + KV_PAGE - 1) / KV_PAGE * KV_PAGE
       offset = reserve(words)
