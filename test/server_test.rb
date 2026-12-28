@@ -132,7 +132,8 @@ class ServerTest < Minitest::Test
 
   def test_stream_reports_inference_io_errors
     socket = StringIO.new
-    _, _, body = @server.send(:stream_response,{},false,false,nil,-> { raise IOError, 'spill failed' },nil)
+    progress = Struct.new(:on_progress).new
+    _, _, body = @server.send(:stream_response,{},false,false,nil,-> { raise IOError, 'spill failed' },progress,nil)
     _,log = capture_io { body.call(socket) }
     assert_includes log,'spill failed'
     assert_includes socket.string,'Inference failed'
