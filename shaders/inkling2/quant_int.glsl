@@ -9,7 +9,7 @@
 //
 // The codes are named scalars (never an array): a struct array reached through
 // an out parameter lands in Function (local) storage and costs an order of
-// magnitude (INPLING2.md lesson 17).
+// magnitude (INKLING2.md lesson 17/18).
 
 struct Chunk {
     uint c0, c1, c2, c3, c4, c5, c6, c7;
@@ -31,8 +31,6 @@ uint negate_bytes(uint v, uint signs) {
     uint sign = ((signs & 15u) * 0x00204081u) & 0x01010101u;
     return (v ^ (sign * 255u)) + sign;
 }
-
-uint sign_bit_byte(uint v, uint bit) { return ((v >> bit) & 1u) != 0u ? 0u : 0u; }
 
 // Chunks per weight block: 1 (block 32), 2 (block 64) or 8 (block 256).
 uint chunk_shift(uint qtype) {
@@ -119,7 +117,6 @@ void load_chunk(uint qtype, uint base, uint c, out Chunk ch) {
         ch.f = vec2(d * float(s8_at(blk + 192u + 2u * lc)), d * float(s8_at(blk + 193u + 2u * lc)));
         uint qlb = blk + n * 64u + (q & 1u) * 32u;
         uint qhb = blk + 128u + n * 32u;
-        uint lo = (q & 2u) == 0u ? 0x0f0f0f0fu : 0u;
         [[unroll]] for (uint j = 0u; j < 8u; ++j) {
             uint v = u32_at(qlb + 4u * j);
             uint code = (q & 2u) == 0u ? (v & 0x0f0f0f0fu) : ((v >> 4u) & 0x0f0f0f0fu);
