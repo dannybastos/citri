@@ -393,7 +393,7 @@ class Citri::Engine::Inkling2::RX7900XTX
         if @head
           build_head(s)
         else
-          moe_scratch = rows > 1 ? allocate_moe_scratch(s, rows) : nil
+          moe_scratch = allocate_moe_scratch(s, rows)
           slots = @pass_slots.fetch(pass)
           blocks = @initial_blocks.map { |key| @slot_offset.fetch(key) }
           cur = @slot_offset[:hidden]
@@ -555,7 +555,10 @@ class Citri::Engine::Inkling2::RX7900XTX
       end
 
       # Batched routed MoE: jobs (row * 8 + slot) are grouped by expert, each
-      # expert's weights read once per tile of its jobs.
+      # expert's weights read once per tile of its jobs. Decode (one token) knows
+      # the 8 expert ids directly, so the kernels run one workgroup per
+      # (output row, job slot) with the ids array in place of the job order
+      # (no moe_plan, one dispatch for gate/up and one for down).
       def moe_batch(s, ffn_norm, ids, weights, moe, phys, rows, scratch)
         gate_up_info = layer_tensor(phys, 'ffn_gate_up_exps.weight')
         down_info = layer_tensor(phys, 'ffn_down_exps.weight')
@@ -563,15 +566,19 @@ class Citri::Engine::Inkling2::RX7900XTX
         beta = bits(@model.arch('activation.situ_beta'))
         lb = bits(@model.arch('activation.situ_linear_beta'))
         qx_norm = fast_quant?(gate_up_info) ? quantize_input(s, ffn_norm, EMBED) : 0
-        s.emit('moe_plan', [ids, scratch[:counts], scratch[:order], jobs, rows], 1)
+        decode = rows == 1 && qx_norm.positive? && fast_quant?(down_info)
+        s.emit('moe_plan', [ids, scratch[:counts], scratch[:order], jobs, rows], 1) unless decode
+        order = decode ? ids : scratch[:order]
         s.emit('moe_gate_up_situ', [gate_up_info[:offset], ffn_norm, scratch[:act], N_FF, gate_up_info[:cols],
                                     QTYPE_IDS.fetch(gate_up_info[:type]), gate_up_info[:row_bytes],
-                                    gate_up_info[:expert_stride_bytes], scratch[:order], scratch[:counts],
-                                    @tables_offset, beta, lb, rows, N_USED, qx_norm], N_FF)
+                                    gate_up_info[:expert_stride_bytes], order, scratch[:counts],
+                                    @tables_offset, beta, lb, rows, N_USED, qx_norm],
+               decode ? N_FF * N_USED : N_FF)
         qx_act = fast_quant?(down_info) ? quantize_rows(s, scratch[:act], N_FF, jobs) : 0
         s.emit('moe_down', [down_info[:offset], scratch[:act], scratch[:down], EMBED, down_info[:cols],
                             QTYPE_IDS.fetch(down_info[:type]), down_info[:row_bytes], down_info[:expert_stride_bytes],
-                            scratch[:order], scratch[:counts], @tables_offset, rows, qx_act], EMBED)
+                            order, scratch[:counts], @tables_offset, rows, qx_act],
+               decode ? EMBED * N_USED : EMBED)
         s.emit('moe_combine', [scratch[:down], weights, moe, EMBED, N_USED, rows * EMBED], (rows * EMBED + 63) / 64)
       end
 
@@ -695,22 +702,11 @@ class Citri::Engine::Inkling2::RX7900XTX
         moe = s.alloc(rows * EMBED)
         beta = bits(@model.arch('activation.situ_beta'))
         lb = bits(@model.arch('activation.situ_linear_beta'))
-        if rows == 1
-          gate_up = s.alloc(2 * N_FF)
-          act = s.alloc(N_FF)
-          gate_up_info = layer_tensor(phys, 'ffn_gate_up_exps.weight')
-          down_info = layer_tensor(phys, 'ffn_down_exps.weight')
-          qx_ffn = fast_quant?(gate_up_info) ? quantize_input(s, ffn_norm, EMBED) : 0
-          N_USED.times do |k|
-            emit_expert(s, gate_up_info, ffn_norm, gate_up, rows: 2 * N_FF, k: k, ids_off: ids, qx: qx_ffn)
-            s.emit('situ', [gate_up, act, N_FF, beta, lb, 1], (N_FF + 63) / 64)
-            qx_act = fast_quant?(down_info) ? quantize_input(s, act, N_FF, cache: false) : 0
-            emit_expert(s, down_info, act, moe, rows: EMBED, k: k, ids_off: ids, scale_off: weights,
-                        accum: k.positive?, qx: qx_act)
-          end
-        else
-          moe_batch(s, ffn_norm, ids, weights, moe, phys, rows, moe_scratch)
-        end
+        # The grouped MoE kernel serves decode too: one dispatch for the gate/up
+        # projection and one for down instead of 16 per-expert dispatches (the
+        # decode path used to emit 8x[gate_up, situ, quantize_x, down] = 32
+        # dispatches per layer execution, ~1300 per token).
+        moe_batch(s, ffn_norm, ids, weights, moe, phys, rows, moe_scratch)
         s.marks["ffn_moe_out-#{slot}"] = [moe, EMBED] if rows == 1
         ffn_conv = conv(s, moe, layer_tensor(phys, 'ffn_post_conv.weight'), slot, ch_offset: 2 * N_KV + EMBED,
                         channels: EMBED, inv: INV5)
