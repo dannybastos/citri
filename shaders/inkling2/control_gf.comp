@@ -1,0 +1,39 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+// Gain/forget projections of one loop control (n x 64 each, shared 64-vector)
+// and the apply (cur - tanh(forget)*cur + tanh(gain)*msg) fused: one workgroup
+// per (row, output element) with 64 threads (one per j). Replaces two
+// f32matvec_tiled dispatches + one control_apply per control. The reduction
+// mirrors f32matvec_tiled (subgroupClusteredAdd of 32 lanes then the sum of
+// the wave partials) so the results are bit-identical.
+layout(local_size_x=64) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform P {
+    uint cur, msg, down, gain_w, forget_w, outv, rows, n_embd;
+} p;
+#include "common.glsl"
+shared float red[16];
+void main() {
+    uint gid = gl_WorkGroupID.x;
+    uint row = gid / p.n_embd;
+    uint i = gid % p.n_embd;
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 31u, wave = tid >> 5;
+    float dv = f32_at(p.down + row * 64u + tid);
+    float g = f32_at(p.gain_w + i * 64u + tid) * dv;
+    float f = f32_at(p.forget_w + i * 64u + tid) * dv;
+    float gw = subgroupClusteredAdd(g, 32);
+    float fw = subgroupClusteredAdd(f, 32);
+    if (lane == 0u) { red[wave] = gw; red[8u + wave] = fw; }
+    barrier();
+    if (tid == 0u) {
+        // Same expression shape as control_apply.comp so the compiler folds it
+        // identically (bit-identical results).
+        uint o = row * p.n_embd + i;
+        float cur = f32_at(p.cur + o);
+        float msg = f32_at(p.msg + o);
+        float gain = tanh(red[0] + red[1]);
+        float forget = tanh(red[8] + red[9]);
+        w[p.outv + o] = floatBitsToUint(cur - forget * cur + gain * msg);
+    }
+}

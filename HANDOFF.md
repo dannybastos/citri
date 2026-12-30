@@ -39,6 +39,10 @@ e como reproduzir tudo. **Depois de qualquer compactação: reler `HANDOFF.md`
       `swa_loop`/`global` usam inputs[0..2] distintos), redução em árvore no
       `quant_matvec_list` (bit-idêntico ao caminho não fundido) e `rmsnorm_q`
       (norma + registros Q8_0 na mesma passada; −153 dispatches/token).
+  13. `e4a73da` — docs da F3 (lição 19).
+  14. *(este commit)* — **F3**: `control` do loop em 3 dispatches
+      (`rmsnorm2.comp` + `control_gf.comp`; `CITRON_OLD_CONTROL=1` para A/B):
+      2051 → 1763 dispatches/token.
 
 ## 2. Fases: o que está pronto e o que não está
 
@@ -119,6 +123,12 @@ Feito:
   (`s.qx_cache[out] = qx`), usada nas attn norms, `ffn_norm` e `output_norm`;
   remove ~153 dispatches de `quantize_x` por token. Decode: 2404 → 2051
   dispatches/token no total.
+- **`control` do loop em 3 dispatches** (`rmsnorm2.comp` + `control_gf.comp`):
+  6 → 3 despachos por controle (96 controles/token): 2051 → 1763
+  dispatches/token; decode 26,4 → 24,9 ms/run, gen.rb 37,8 ms/token
+  (26,5 tok/s), prefill 1,58 s (267 tok/s). `CITRON_OLD_CONTROL=1` reproduz o
+  caminho antigo byte a byte (o fundido difere ~1–2 ulp no apply → 0,4% nos
+  logits por flips de MoE).
 - **Kernels pequenos**: `rmsnorm`, `mix`, `f32matvec_tiled` com 256 threads e
   `subgroupClusteredAdd` (1 barreira em vez de 6–7);
   `router_topk` com `subgroupClusteredMax`+`Min`;
@@ -173,23 +183,23 @@ RUBYLIB=lib ruby build/bench-kernels.rb [rmsnorm mix f32matmul f32matvec_tiled g
   somatório do perfil dá ~407 ms); use `gen-prefill-bench.rb` para o número
   final.
 
-### R9700, IQ3_S — perfil decode (~2260 dispatches/token, 26,0 ms/run)
+### R9700, IQ3_S — perfil decode (1763 dispatches/token, 24,9 ms/run)
 ```
-rmsnorm              15,7%  (393× 0,010 ms)
-moe_down             11,4%  (48× 0,062 ms)   <- Q2_0/IQ4_NL por job (grade linha×slot)
-f32matvec_tiled      10,2%  (336× 0,008 ms)
-quant_matvec_list    10,1%  (64× 0,041 ms)   <- projeções de atenção fundidas
-moe_gate_up_situ      9,9%  (48× 0,054 ms)   <- IQ1_S/IQ2/IQ3
-mix                   9,4%  (120× 0,020 ms)
-quant_matvec_tiled    7,3%  (49× 0,039 ms)
-add_scaled 4,0% · conv 3,4% · quantize_x/l2clip/attn_*/control_apply ~1-3% cada
-por grupo (ms/run): pre_a 2,30 pre_b 0,55 core_a1 4,92 core_a2 3,27 core_a3 1,78
-core_b1 4,88 core_b2 3,30 core_b3 1,71 suffix1..3 ~0,78 head 0,93
+rmsnorm_q            12,4%  (153× 0,020 ms)
+quant_matvec_list    11,2%  (104× 0,027 ms)
+moe_down             10,9%  (48× 0,057 ms)
+mix                  10,5%  (120× 0,022 ms)
+moe_gate_up_situ     ~10%   (48× 0,054 ms)
+f32matvec_tiled      ~7%    (240× 0,007 ms)  <- down+router (gain/forget fundidos)
+quant_matvec_tiled   ~7%    (49× 0,039 ms)
+add_scaled/conv/quantize_x/l2clip/attn_*/control_gf ~1-4% cada
+por grupo (ms/run): pre_a 2,16 pre_b 0,45 core_a1 4,64 core_a2 3,12 core_a3 1,72
+core_b1 4,71 core_b2 3,20 core_b3 1,63 suffix1..3 ~0,80 head 0,86
 ```
-Despachos por token (`/tmp/hist3.rb`): f32matvec_tiled 336, rmsnorm 240 +
-rmsnorm_q 153, conv 192, l2clip 144, mix 120, quant_matvec_list 104,
-control_apply 96, quantize_x 96, add_scaled 88, quant_matvec_tiled 49, MoE
-48×3+48, attn_* 144 → 2051 no total (eram 2404).
+Despachos por token (`/tmp/hist3.rb`, 1763): rmsnorm 240 + rmsnorm_q 153,
+f32matvec_tiled 240, conv 192, l2clip 144, mix 120, quant_matvec_list 104,
+quantize_x 96, add_scaled 88, control_gf 96, rmsnorm2 96, quant_matvec_tiled 49,
+MoE 48×3+48, attn_* 144. (Eram 2404 no início da rodada.)
 (baseline F2: 68,0 ms/run; quant_matvec_tiled 22,8, rmsnorm 10,5, router_topk 3,1,
 mix 8,2, f32matvec_tiled 5,5.)
 

@@ -1,0 +1,41 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+// Two weighted-less RMSNorms (cur and msg, eps = EPS_MIX) written as the two
+// halves of one [rows][2n] buffer, in one dispatch instead of two. Mirrors
+// rmsnorm.comp (256 threads, subgroupClusteredAdd over 8 waves) so the values
+// are bit-identical to two rmsnorm dispatches.
+layout(local_size_x=256) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform P {
+    uint x0, x1, outv, n, eps_bits;
+} p;
+#include "common.glsl"
+shared float red[16];
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 31u, wave = tid >> 5;
+    uint base0 = p.x0 + row * p.n;
+    uint base1 = p.x1 + row * p.n;
+    float s0 = 0.0, s1 = 0.0;
+    for (uint j = tid; j < p.n; j += 256u) {
+        float a = f32_at(base0 + j);
+        float b = f32_at(base1 + j);
+        s0 += a * a;
+        s1 += b * b;
+    }
+    float w0 = subgroupClusteredAdd(s0, 32);
+    float w1 = subgroupClusteredAdd(s1, 32);
+    if (lane == 0u) { red[wave] = w0; red[8u + wave] = w1; }
+    barrier();
+    float t0 = red[0] + red[1] + red[2] + red[3] + red[4] + red[5] + red[6] + red[7];
+    float t1 = red[8] + red[9] + red[10] + red[11] + red[12] + red[13] + red[14] + red[15];
+    float eps = uintBitsToFloat(p.eps_bits);
+    float inv0 = 1.0 / sqrt(t0 / float(p.n) + eps);
+    float inv1 = 1.0 / sqrt(t1 / float(p.n) + eps);
+    uint obase = p.outv + row * 2u * p.n;
+    for (uint j = tid; j < p.n; j += 256u) {
+        w[obase + j] = floatBitsToUint(f32_at(base0 + j) * inv0);
+        w[obase + p.n + j] = floatBitsToUint(f32_at(base1 + j) * inv1);
+    }
+}

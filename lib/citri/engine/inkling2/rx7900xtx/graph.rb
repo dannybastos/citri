@@ -13,7 +13,7 @@ class Citri::Engine::Inkling2::RX7900XTX
     SHADERS = %w[
       rmsnorm f32matvec quant_matvec l2clip conv mix control_apply router_topk situ
       kv_store attn_scores attn_softmax attn_values sigmoid_mul add_scaled softcap fill_zero quantize_x quant_matvec_tiled f32matvec_tiled
-      attn_rows f32matmul moe_plan moe_gate_up_situ moe_down moe_combine quant_matvec_list rmsnorm_q
+      attn_rows f32matmul moe_plan moe_gate_up_situ moe_down moe_combine quant_matvec_list rmsnorm_q rmsnorm2 control_gf
     ].freeze
     QTYPE_IDS = {
       'Q8_0' => 8, 'IQ4_NL' => 20, 'Q2_0' => 42, 'Q4_K' => 12, 'Q5_K' => 13, 'Q6_K' => 14,
@@ -562,15 +562,32 @@ class Citri::Engine::Inkling2::RX7900XTX
         out
       end
 
+      # The loop control of one gate: two RMSNorms (rmsnorm2), the down matvec
+      # (64 x 2·EMBED) and the fused gain/forget/apply (control_gf). Three
+      # dispatches instead of six when the tensors are F32; the values match the
+      # per-matvec path to float32 rounding (~1e-7, see INKLING2.md lesson 19).
+      # CITRON_OLD_CONTROL=1 keeps the six-dispatch path for A/B.
       def control(s, cur, msg, phys, ctrl)
         rows = s.rows
+        down_info = layer_tensor(phys, "loop_#{ctrl}_ctrl_down.weight")
+        gain_info = layer_tensor(phys, "loop_#{ctrl}_ctrl_gain.weight")
+        forget_info = layer_tensor(phys, "loop_#{ctrl}_ctrl_forget.weight")
+        fused = [down_info, gain_info, forget_info].all? { |i| i[:type] == 'F32' } &&
+                ENV['CITRON_OLD_CONTROL'].to_s.empty?
         gate = s.alloc(rows * 2 * EMBED)
+        out = s.alloc(rows * EMBED)
+        if fused
+          s.emit('rmsnorm2', [cur, msg, gate, EMBED, bits(EPS_MIX)], rows)
+          down = matvec(s, down_info, gate, rows: 64, cols: 2 * EMBED)
+          s.emit('control_gf', [cur, msg, down, gain_info[:offset], forget_info[:offset], out, rows, EMBED],
+                 rows * EMBED)
+          return out
+        end
         s.emit('rmsnorm', [cur, gate, 0, EMBED, bits(EPS_MIX), 2 * EMBED], rows)
         s.emit('rmsnorm', [msg, gate + EMBED, 0, EMBED, bits(EPS_MIX), 2 * EMBED], rows)
-        down = matvec(s, layer_tensor(phys, "loop_#{ctrl}_ctrl_down.weight"), gate, rows: 64, cols: 2 * EMBED)
-        gain = matvec(s, layer_tensor(phys, "loop_#{ctrl}_ctrl_gain.weight"), down, rows: EMBED, cols: 64)
-        forget = matvec(s, layer_tensor(phys, "loop_#{ctrl}_ctrl_forget.weight"), down, rows: EMBED, cols: 64)
-        out = s.alloc(rows * EMBED)
+        down = matvec(s, down_info, gate, rows: 64, cols: 2 * EMBED)
+        gain = matvec(s, gain_info, down, rows: EMBED, cols: 64)
+        forget = matvec(s, forget_info, down, rows: EMBED, cols: 64)
         s.emit('control_apply', [cur, msg, gain, forget, out, rows * EMBED], (rows * EMBED + 63) / 64)
         out
       end

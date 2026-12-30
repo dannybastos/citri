@@ -601,10 +601,10 @@ echo "The capital of France is" | ruby -Ilib bin/citri -e Inkling2 \
   repetições, wall/N).
 - **Desempenho F3 (R9700, IQ3_S; baseline de F2 entre parênteses)**:
   - prefill 421 tokens (`build/gen-prefill-bench.rb`, top=1377 nos dois):
-    `batch=128` 9,35 s (50 tok/s) → **1,59 s (264 tok/s)**; `batch=16`
-    9,8 s → 2,61 s (161 tok/s);
+    `batch=128` 9,35 s (50 tok/s) → **1,58 s (267 tok/s)**; `batch=16`
+    9,8 s → 2,62 s (161 tok/s);
   - decode (`build/gen.rb`, 18 tokens, temp 0): 64,6 ms/token (15,5 tok/s) →
-    **37,7 ms/token (26,5 tok/s)**; com `CITRON_SCALAR=1` (rollback) 53,5
+    **37,8 ms/token (26,5 tok/s)**; com `CITRON_SCALAR=1` (rollback) 53,5
     ms/token;
   - perfil lote/WIDTH=16: 417,6 → **96,4 ms/run** (moe_gate_up_situ 132 → 27,
     quant_matvec_tiled 120 → 19,5, moe_down 34 → 17,4, f32matvec_tiled 37,6 →
@@ -613,7 +613,7 @@ echo "The capital of France is" | ruby -Ilib bin/citri -e Inkling2 \
     (moe_gate_up_situ 110, moe_down 73, quant_matvec_list 56 +
     quant_matvec_tiled 17 (eram 138 juntos), f32matvec_tiled 25, attn_rows 22,
     moe_plan 13);
-  - perfil decode: 68,0 → **26,0 ms/run** (rmsnorm 10,5 → 4,1,
+  - perfil decode: 68,0 → **24,9 ms/run** (rmsnorm 10,5 → 4,1,
     quant_matvec_list+quant_matvec_tiled 22,8 → 4,5, moe_down 3,0,
     moe_gate_up_situ 2,6, f32matvec_tiled 2,7, mix 2,5, router_topk 3,1 → 0,4);
   - paridade: top-1/top-5 do prefill × decode iguais em 5 prompts
@@ -744,7 +744,11 @@ echo "The capital of France is" | ruby -Ilib bin/citri -e Inkling2 \
     Lição: valide fusões com `compare-logits` (relL2 = 0) contra o caminho
     antigo, não só top-1; e iguale a ordem de redução (o `subgroupClusteredAdd`
     vs árvore de 64 threads dá ~1e-7 por matvec, que vira 1–2% nos logits
-    pelos flips de MoE).
+    pelos flips de MoE). O `control_gf` (gain/forget/apply fundidos) ficou
+    ~1–2 ulp diferente do `control_apply` + 2 matvecs mesmo com a mesma forma
+    de expressão no SPIR-V (o `precise` muda o codegen e quebra a identidade
+    com o caminho antigo) — fica documentado que esse par difere a ~1e-6 e que
+    `CITRON_OLD_CONTROL=1` reproduz o caminho antigo byte a byte.
 18. **O que de fato acelerou (F3, lições para os próximos kernels)**:
     1. *Paralelismo por chunk de 32 colunas*: os kernels por linha tinham 64
        threads para `cols/256` blocos (9 threads ativos em 2304 colunas!);
@@ -990,8 +994,9 @@ Implementado e validado no R9700 (detalhes em §6 e números em §8).
 Baseline (F2): decode 64,6 ms/token (15,5 tok/s), prefill 421 tokens 9,35 s
 (50 tok/s), lote/WIDTH=16 417,6 ms, ~2200 dispatches/passe de 128 linhas e
 ~2500/token, 12 dos 14 tipos GGUF em caminho escalar F32.
-Estado atual (ver §8): decode ~37,7 ms/token (26,5 tok/s), prefill ~264 tok/s,
-lote/WIDTH=16 ~96 ms, lote/WIDTH=128 ~344 ms, 13 tipos em caminho inteiro/dp4a
+Estado atual (ver §8): decode 37,8 ms/token (26,5 tok/s), prefill ~267 tok/s,
+lote/WIDTH=16 ~96 ms, lote/WIDTH=128 ~345 ms, 1763 dispatches/token,
+13 tipos em caminho inteiro/dp4a
 (`quant_int.glsl`), projeções de atenção fundidas (`quant_matvec_list`),
 `CITRON_SCALAR=1`/`CITRON_NO_LIST=1` para A/B; logits bit-idênticos ao
 baseline pré-fusão.
@@ -1047,11 +1052,18 @@ baseline pré-fusão.
       dispatches de `quantize_x` por token (249 → 96) e uma releitura da
       linha. Decode: 2404 → 2051 dispatches/token ao todo (incluindo o
       multi-matvec e a correção dos passes de loop, ver lição 19).
-- [ ] fusions restantes: `sigmoid_mul+quantize_x`, `router_topk+situ`, e um
-      kernel para o `control` de loop (2 rmsnorm + 3 matvecs F32 + apply = 576
-      dispatches/token; a tentativa de 1 WG por linha sobre 1,2 MB de pesos
-      regrediu para 0,6 ms/controle — precisa de grade por linha de saída em
-      2-3 dispatches, não 1).
+- [x] **`control` de loop em 3 dispatches** (`rmsnorm2.comp` +
+      `control_gf.comp`): a norma dupla (cur/msg em `[rows][2·EMBED]`) num só
+      kernel, o `down` no `f32matvec_tiled` e `gain`/`forget`/apply fundidos
+      (1 WG por (linha, elemento de saída), 64 threads = um por j, redução
+      idêntica ao `f32matvec_tiled`). 6 → 3 dispatches por controle: −288
+      dispatches/token (2051 → 1763 no total), decode 26,4 → 24,9 ms/run,
+      `gen.rb` 39,2 → 37,8 ms/token (26,5 tok/s), prefill 421 tokens
+      batch=128 1,58 s (267 tok/s). `CITRON_OLD_CONTROL=1` mantém o caminho de
+      6 dispatches para A/B (difere ~1–2 ulp no apply, 0,4% nos logits por
+      flips de MoE; ver lição 19). Tentativa descartada: um único kernel com
+      1 WG por linha lendo 1,2 MB de pesos F32 (0,6 ms/controle).
+- [ ] fusions restantes: `sigmoid_mul+quantize_x`, `router_topk+situ`.
 - [ ] atenção tiled/flash-like para contexto longo (hoje `attn_rows` é O(n_keys)
       por linha×head; `build/profile-ops.rb` com prompt N=2048+ para medir).
 - [ ] reduzir as cópias host↔device por token (`bank`/`passout`/`hidden`) e
