@@ -257,6 +257,21 @@ class Citri::Engine::Inkling2::RX7900XTX
 
       def kv_base(slot) = @kv_base.fetch(slot)
 
+      # Profiling: the dispatches of a schedule (in recorded order) and the
+      # GPU milliseconds of the last run, when timestamps were recorded
+      # (CITRI_PROFILE / CITRI_PROFILE_PROMPT, see §8 of INKLING2.md).
+      def op_names(mode) = @schedules.fetch(mode).ops.map(&:first)
+
+      # The GPU milliseconds of the last submitted schedule: its command buffer
+      # resets the timestamp pool and writes its dispatches from index 0, so
+      # count is the number of dispatches (op_names(mode).size) of that
+      # schedule.
+      def last_times(count)
+        buf = "\0" * (8 * count)
+        n = Compute.last_times(@ctx, buf, count)
+        n.zero? ? [] : buf.unpack('d*')[0, n]
+      end
+
       def close
         return unless @ctx
         Compute.free(@ctx)
@@ -709,7 +724,10 @@ class Citri::Engine::Inkling2::RX7900XTX
 
       def create_context
         binaries = SHADERS.map { |name| File.binread(File.join(ROOT, "build/inkling2/#{name}.spv")) }
-        @ctx = Compute.create(@bytes, binaries[0], @parent, 0, 0, 0, 0, @gpu_index)
+        # Timers for per-dispatch GPU timestamps (CITRI_PROFILE=1 for decode,
+        # CITRI_PROFILE_PROMPT=1 for every schedule; see §8 of INKLING2.md).
+        profiling = ENV['CITRI_PROFILE_PROMPT'].to_s.empty? && ENV['CITRI_PROFILE'].to_s.empty? ? 0 : 1
+        @ctx = Compute.create(@bytes, binaries[0], @parent, profiling, 0, 0, 0, @gpu_index)
         @kernels = {SHADERS[0] => 0}
         SHADERS.drop(1).each_with_index do |name, i|
           code = binaries[i + 1]
@@ -756,7 +774,10 @@ class Citri::Engine::Inkling2::RX7900XTX
       end
 
       def record_schedule(mode, s)
-        Compute.check(Compute.begin_extra(@ctx, mode)) unless mode.zero?
+        # begin_prompt names the schedule to profile when CITRI_PROFILE_PROMPT
+        # is set (otherwise it is begin_extra); for decode it only sets the
+        # profile mode of the initial command buffer.
+        Compute.check(Compute.begin_prompt(@ctx, mode))
         pass = Compute::Mode.subtype(mode) / Compute::Mode::PASS_STRIDE
         s.links.each do |dst, source, port, bytes|
           if port.is_a?(Array) && port[0] == :input

@@ -1179,10 +1179,14 @@ int citri_run(Compute *c) {
     return rc == VK_SUCCESS ? vkQueueWaitIdle(c->queue) : rc;
 }
 
+// Reads the first capacity timestamps of the pool: the last submitted timed
+// schedule reset the pool and wrote its own dispatches from index 0, so the
+// caller passes the dispatch count of the schedule it ran (a context whose
+// several schedules are timed would otherwise exceed the cumulative counter).
 int citri_last_times(Compute *c, double *ms, uint32_t capacity) {
     uint64_t ticks[MAX_TIMESTAMPS];
-    uint32_t n = c->timed_dispatches;
-    if (!n || n > capacity) return 0;
+    uint32_t n = capacity;
+    if (!n || n > MAX_TIMESTAMPS / 2) return 0;
     if (vkGetQueryPoolResults(c->device, c->timers, 0, 2*n, sizeof(ticks), ticks, sizeof(*ticks),
                               VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) return 0;
     for (uint32_t i = 0; i < n; ++i) ms[i] = (ticks[2*i+1]-ticks[2*i]) * (double)c->timestamp_ns / 1e6;
@@ -1259,15 +1263,28 @@ int citri_begin_extra(Compute *c, CitriMode mode) {
     c->recording_mode = mode;
     VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     rc = vkBeginCommandBuffer(c->cmd, &begin);
-    if (rc == VK_SUCCESS && c->profile_mode == c->recording_mode && c->timers)
+    if (rc == VK_SUCCESS && c->profile_mode == c->recording_mode && c->timers) {
+        // Each timed schedule resets the pool and numbers its dispatches from 0.
+        c->timed_dispatches = 0;
         vkCmdResetQueryPool(c->cmd, c->timers, 0, MAX_TIMESTAMPS);
+    }
     return rc;
 }
 
-// The prompt batch: a prefill mode that CITRI_PROFILE_PROMPT times.
+// The prompt batch: a prefill mode that CITRI_PROFILE_PROMPT times. Subtype 0
+// is the decode schedule, already recording in the initial command buffer: it
+// only needs profile_mode set (and its timers reset).
 int citri_begin_prompt(Compute *c, CitriMode mode) {
     if (CITRI_MODE_KIND(mode) != CITRI_PREFILL) return VK_ERROR_INITIALIZATION_FAILED;
     if (getenv("CITRI_PROFILE_PROMPT")) c->profile_mode = mode;
+    if (mode == CITRI_MODE(CITRI_PREFILL, 0) && c->schedules[CITRI_PREFILL][0] == c->cmd &&
+        c->recording_mode == mode) {
+        if (c->profile_mode == c->recording_mode && c->timers) {
+            c->timed_dispatches = 0;
+            vkCmdResetQueryPool(c->cmd, c->timers, 0, MAX_TIMESTAMPS);
+        }
+        return VK_SUCCESS;
+    }
     return citri_begin_extra(c, mode);
 }
 

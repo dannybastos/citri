@@ -549,6 +549,12 @@ echo "The capital of France is" | ruby -Ilib bin/citri -e Inkling2 \
   - ponta a ponta (`bin/citri -e Inkling2` com prompt de 434 tokens, IQ3_S):
     log do core `prefill 434 tokens (44.4 tok/s)`. Com prompt pequeno (21
     tokens) o lote não ajuda (≈21,7 tok/s, lotes de 16 e 4).
+- Perfil por kernel (F3, `build/profile-ops.rb`): `PROFILE=decode N=5 ruby
+  build/profile-ops.rb` / `PROFILE=batch WIDTH=16 N=80 ruby
+  build/profile-ops.rb`. Usa `CITRI_PROFILE_PROMPT=1` (todos os schedules
+  cronometrados via `Compute.begin_prompt`; `Group#op_names`/`#last_times`)
+  e timestamps por dispatch do C (`MAX_TIMESTAMPS=8192` → 4096 dispatches por
+  contexto; em lote grande use WIDTH=16). Números e ranking em `HANDOFF.md` §3.
 - Template fixtures: compilar `diagnostics/jinja-render.cpp` (linkando
   `common/jinja/*.cpp`, `common/unicode.cpp`, `common/json.cpp` e stub
   `ggml_abort`) para `build/jinja-render`, depois
