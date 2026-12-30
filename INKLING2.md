@@ -642,18 +642,25 @@ echo "The capital of France is" | ruby -Ilib bin/citri -e Inkling2 \
     `relL2` ~1e-2–4e-2 nos logits (o llama.cpp também varia com a largura do
     lote). Compare top-1/top-5 e valide com o `qx` ligado dos dois lados para
     isolar bugs reais (aí a diferença cai a 3e-5).
-17. **Tentativa de tile escalar (F3) regrediu**: transformar `scalar_block_dot`
-    em `block_dot_tile` (decodifica 1 peso e multiplica em `acc[0..nb)` com
-    `xb[16]`/`acc[16]` de parâmetros) validou todos os 16 tipos contra
-    `build/inkling2-ref/quant` (rel ~1e-7, `build/test-quant-batch.rb`), mas o
-    desempenho caiu de 50 para 19–26 tok/s no lote. Causa provável: função
-    grande com `switch` por bloco + arrays locais indexados por variável (vão
-    para memória local / quebram o pipeline) em vez de registradores. O
-    caminho certo é especializar o tipo em tempo de compilação de pipeline
-    (`layout(constant_id=0) const uint QTYPE` + `Compute.add_variant`, como o
-    Qwen4 faz em `tile_matvec`/`qwen4_*_prompt`, mapeando nome→índice por
-    tipo), aí o `switch` some e o laço de linhas desenrola em registradores —
-    reverter a tentativa deixou o F2 intacto.
+17. **Duas tentativas de F3 regrediram e foram revertidas** (o F2 ficou
+    intacto, 45–50 tok/s e testes passando):
+    1. *Tile escalar* (`block_dot_tile` decodificando 1 peso para `acc[0..nb)`
+       com `xb[16]`/`acc[16]`): **correto** — validou os 16 tipos contra
+       `build/inkling2-ref/quant` (rel ~1e-7, `build/test-quant-batch.rb`), mas
+       caiu de 50 para 19–26 tok/s. Arrays locais indexados por variável
+       (memória local) e `switch` grande por bloco matam o codegen.
+    2. *Especialização por tipo* (`layout(constant_id=0) const uint QTYPE` em
+       `quant_blocks.glsl` + `Compute.add_variant` por tipo, com `@kernels`
+       nome→{tipo→índice}): `quant_matvec`/`quant_matvec_tiled` não mudaram
+       nada (45,8 vs 45,0 tok/s), e especializar `moe_gate_up_situ` deixou o
+       lote **4× mais lento** (5,02 s vs 1,33 s em 60 tokens/32 linhas) — o
+       decoder especializado foi inlinado duas vezes (gate e up) e estourou
+       registradores/ocupância; `moe_down` não regrediu. Lição: antes de mexer
+       nesses kernels, medir por kernel (o Qwen4 usa `Compute.last_ticks` e
+       `CITRON_REPLAY`; o Inkling2 ainda não tem esse profiling ligado) e
+       considerar WMMA/cooperative matrix (matrizes) em vez de micro-tiles
+       escalares — o ganho de 10–50× do F3 provavelmente vem dos matrix cores
+       e de fusões, não do `switch` de tipo.
 
 ## 10. Limitações e próximos passos
 
@@ -861,18 +868,20 @@ Implementado e validado no R9700 (detalhes em §6 e números em §8).
 Hoje: ~16–18 tok/s, ~3000 dispatches/token, 12 dos 14 tipos GGUF ainda em
 caminho escalar F32, ~9 KiB copiados host↔device por grupo × 12 × 5.
 
-- [ ] **Especializar o tipo de quantização por pipeline** (`layout(constant_id=0)
-      const uint QTYPE` + `Compute.add_variant`, padrão do Qwen4 em
-      `graph.rb:133`): remove o `switch (qtype)` de `scalar_block_dot`/matvec e
-      os kernels MoE; `@kernels` passa a mapear `nome → índice por tipo`
-      (`QTYPE_IDS`). Base para os itens abaixo (lição 17: a versão genérica com
-      arrays locais regrediu de 50 para 19–26 tok/s).
+- [ ] **Perfilar por kernel antes de otimizar**: ligar timestamps/per-dispatch
+      (`Compute.last_ticks`, como o Qwen4 em `e58167b`/`CITRON_REPLAY`) e
+      medir por kernel no decode e no lote (lição 17: duas tentativas — tile
+      escalar e especialização por tipo — regrediram ou não ganharam nada sem
+      esse dado; `moe_gate_up_situ` é sensível a inlining/registradores).
+- [ ] WMMA/cooperative matrix (gfx11/gfx12) para os matvecs quantizados em
+      lote (matrizes de blocos em vez de micro-tiles escalares; caminho que o
+      Qwen4 tomou com `qwen4_*_wmma`/`*_prompt`, `tile_dot.glsl`), com
+      variantes escalares de rollback (`CITRON_FORCE_SCALAR`).
 - [ ] caminho inteiro (`dotPacked4x8`/`dp4a`) + ativação Q8_0 para IQ1/IQ2/IQ3/
       Q2_0/Q4_K/Q5_K/Q6_K/IQ4_XS
 - [ ] lote: decodificar o bloco de peso uma vez por tile em registradores
-      (laço `nb` desenrolado com bound constante após a especialização),
-      validando com `build/test-quant-batch.rb` (16 tipos) e comparando top-1
-      contra o decode
+      (validar com `build/test-quant-batch.rb`, 16 tipos, e comparar top-1
+      contra o decode)
 - [ ] cooperative matrix/WMMA (gfx11/gfx12) para `quant_matvec(_tiled)` e
       `f32matvec(_tiled)` (reusar padrão `build/rdna4/` e `CITRON_FORCE_SCALAR`)
 - [ ] fusões para cortar dispatches (`rmsnorm+matvec`, `add_scaled`,
