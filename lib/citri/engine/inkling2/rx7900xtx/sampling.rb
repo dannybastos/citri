@@ -13,6 +13,7 @@ class Citri::Engine::Inkling2::RX7900XTX
       'high' => 0.9, 'xhigh' => 0.99, 'max' => 0.99
     }.freeze
     DEFAULT_DEFAULTS = {temperature: 1.0, top_p: 1.0, top_k: 50, min_p: 0.0}.freeze
+    HISTORY = 64
     attr_reader :reasoning, :temperature, :reasoning_temperature, :top_k, :top_p, :min_p, :presence_penalty, :repetition_penalty
 
     # Same rules as the embedded chat template: names must be known (trimmed),
@@ -64,5 +65,57 @@ class Citri::Engine::Inkling2::RX7900XTX
     def effort_text = self.class.format_effort_number(effort_number)
     def greedy? = @temperature.zero?
     def penalties? = !@presence_penalty.zero? || @repetition_penalty != 1.0
+
+    # Samples one token from a float32 logits buffer (one word per vocabulary
+    # entry). The caller may override the temperature for a thinking block.
+    def sample_logits(logits_bytes, vocab:, rng:, history: nil, temperature: nil)
+      logits = logits_bytes.unpack('e*')
+      logits = logits[0, vocab] if logits.size > vocab
+      apply_penalties(logits, history) if history && penalties?
+      temp = temperature.nil? ? @temperature : Float(temperature)
+      return argmax(logits) if temp.zero?
+      k = [@top_k, vocab].min
+      candidates = logits.each_with_index.max_by(k) { |value, _| value }
+      peak = candidates.first[0]
+      values = candidates.map { |value, _| Math.exp((value - peak) / temp) }
+      limit = @top_p * values.sum
+      kept = []
+      total = 0.0
+      candidates.each_with_index do |(_, id), i|
+        value = values[i]
+        break if value < @min_p
+        kept << [id, value]
+        total += value
+        break if total >= limit
+      end
+      draw = rng.rand * total
+      kept.each do |id, value|
+        draw -= value
+        return id if draw.negative?
+      end
+      kept.last[0]
+    end
+
+    private
+
+    def apply_penalties(logits, history)
+      history.uniq.each do |id|
+        next unless id >= 0 && id < logits.size
+        logits[id] -= @presence_penalty unless @presence_penalty.zero?
+        next if @repetition_penalty == 1.0
+        logits[id] = logits[id].positive? ? logits[id] / @repetition_penalty : logits[id] * @repetition_penalty
+      end
+    end
+
+    def argmax(logits)
+      best_id = 0
+      best = logits[0]
+      logits.each_with_index do |value, i|
+        next unless value > best
+        best = value
+        best_id = i
+      end
+      best_id
+    end
   end
 end

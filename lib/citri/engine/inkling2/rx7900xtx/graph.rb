@@ -11,9 +11,13 @@ class Citri::Engine::Inkling2::RX7900XTX
   class Graph
     SHADERS = %w[
       rmsnorm f32matvec quant_matvec l2clip conv mix control_apply router_topk situ
-      kv_store attn_scores attn_softmax attn_values sigmoid_mul add_scaled softcap
+      kv_store attn_scores attn_softmax attn_values sigmoid_mul add_scaled softcap fill_zero
     ].freeze
-    QTYPE_IDS = {'Q8_0' => 8, 'IQ4_NL' => 20}.freeze
+    QTYPE_IDS = {
+      'Q8_0' => 8, 'IQ4_NL' => 20, 'Q2_0' => 42, 'Q4_K' => 12, 'Q5_K' => 13, 'Q6_K' => 14,
+      'IQ4_XS' => 23, 'IQ2_XXS' => 16, 'IQ2_XS' => 17, 'IQ2_S' => 22, 'IQ3_XXS' => 18,
+      'IQ3_S' => 21, 'IQ1_S' => 19, 'IQ1_M' => 29
+    }.freeze
     EMBED = 2304
     N_HEAD = 24
     N_HEAD_KV = 8
@@ -79,6 +83,8 @@ class Citri::Engine::Inkling2::RX7900XTX
         @head = head
         @parent = parent
         @words = 0
+        @tables = File.binread(File.join(ROOT, 'build/iq-tables.bin'))
+        @tables_offset = alloc_words(@tables.bytesize / 4)
         @tensors = {}
         @kv_base = {}
         @kv_ring = {}
@@ -91,6 +97,13 @@ class Citri::Engine::Inkling2::RX7900XTX
         @schedules = {}
         @modes = @pass_slots.size
         @modes.times { |mode| @schedules[mode] = build_schedule(mode) }
+        if @state_ranges.any?
+          reset = Schedule.new(@words)
+          @state_ranges.each do |offset, words|
+            reset.emit('fill_zero', [offset, words], (words + 63) / 64)
+          end
+          @schedules[3] = reset
+        end
         @bytes = @words * 4
         @capture_marks = {}
         if ENV['CITRI_INK_CAPTURE'] && !ENV['CITRI_INK_CAPTURE'].empty?
@@ -129,6 +142,10 @@ class Citri::Engine::Inkling2::RX7900XTX
         raise ArgumentError, "no schedule mode #{mode}" unless @schedules.key?(mode)
         Compute.check(Compute.run_chain([@ctx], 1, mode))
         nil
+      end
+
+      def reset_state!
+        run(3) if @schedules.key?(3)
       end
 
       def close
@@ -184,12 +201,14 @@ class Citri::Engine::Inkling2::RX7900XTX
           @pass_slots.flatten.uniq.each do |slot|
             swa = @model.swa_slot?(slot)
             cap = swa ? RING : @capacity
-            @kv_base[slot] = alloc_words(cap * 2 * N_KV)
+            @kv_base[slot] = alloc_words(cap * N_KV)
             @kv_ring[slot] = swa ? RING : 0
             @kv_cap[slot] = cap
             @conv_base[slot] = alloc_words(3 * STATE_STRIDE)
             @state_ranges << [@conv_base[slot], 3 * STATE_STRIDE]
           end
+          max_cap = @kv_cap.values.max || 0
+          @scratch_offset = max_cap.positive? ? alloc_words(N_HEAD * max_cap) : 0
         end
       end
 
@@ -208,10 +227,7 @@ class Citri::Engine::Inkling2::RX7900XTX
 
       def build_schedule(mode)
         s = Schedule.new(@words)
-        unless @head
-          max_cap = @kv_cap.values.max || 0
-          s.scratch = s.alloc(N_HEAD * max_cap) if max_cap.positive?
-        end
+        s.scratch = @scratch_offset if !@head && @scratch_offset.to_i.positive?
         if @head
           build_head(s)
         else
@@ -245,9 +261,10 @@ class Citri::Engine::Inkling2::RX7900XTX
         case info[:type]
         when 'F32'
           s.emit('f32matvec', [info[:offset], x, out, rows, cols], (rows + 63) / 64)
-        when 'Q8_0', 'IQ4_NL'
+        when *QTYPE_IDS.keys
           s.emit('quant_matvec', [info[:offset], x, out, rows, cols, QTYPE_IDS.fetch(info[:type]),
-                                  info[:row_bytes], info[:expert_stride_bytes], 0, bits(1.0), 0, 0, 0], (rows + 63) / 64)
+                                  info[:row_bytes], info[:expert_stride_bytes], 0, bits(1.0), 0, 0, 0, @tables_offset],
+                 (rows + 63) / 64)
         else
           raise ArgumentError, "unsupported tensor type #{info[:type]} in #{info[:name]}"
         end
@@ -257,7 +274,7 @@ class Citri::Engine::Inkling2::RX7900XTX
       def emit_expert(s, info, x, out, rows:, k:, ids_off:, scale_off: nil, accum: false)
         s.emit('quant_matvec', [info[:offset], x, out, rows, info[:cols], QTYPE_IDS.fetch(info[:type]),
                                 info[:row_bytes], info[:expert_stride_bytes], k, bits(1.0), accum ? 1 : 0,
-                                ids_off, scale_off || 0], (rows + 63) / 64)
+                                ids_off, scale_off || 0, @tables_offset], (rows + 63) / 64)
       end
 
       def mix(s, states, query_offset, n_queries)
@@ -364,7 +381,7 @@ class Citri::Engine::Inkling2::RX7900XTX
         ring = @kv_ring.fetch(slot)
         cap = @kv_cap.fetch(slot)
         pos = @slot_offset[:pos]
-        s.emit('kv_store', [kv_base, kclip, vnorm, pos, ring, N_KV], (2 * N_KV + 63) / 64)
+        s.emit('kv_store', [kv_base, kclip, vnorm, pos, ring, N_KV], (N_KV + 63) / 64)
         s.emit('attn_scores', [qclip, rclip, layer_tensor(phys, 'attn_rel_bias.weight')[:offset], sinks,
                                kv_base, pos, ring, N_HEAD, N_HEAD_KV, HEAD_DIM, RING, N_REL, s.scratch, cap],
                (N_HEAD * cap + 63) / 64)
@@ -447,6 +464,7 @@ class Citri::Engine::Inkling2::RX7900XTX
 
       def load_weights
         buffer = Compute.mapped(@ctx)
+        buffer[@tables_offset * 4, @tables.bytesize] = @tables
         File.open(@model.path, 'rb') do |io|
           @tensors.each_value do |info|
             Weights.copy(io, info[:tensor], buffer, info[:offset] * 4, info[:bytes])
@@ -465,7 +483,17 @@ class Citri::Engine::Inkling2::RX7900XTX
         capture_ranges = @capture_marks.values.map { |_, off, words| [off * 4, words * 4] }.uniq
         ranges = (@input_ranges + [@output_range] + capture_ranges).sort_by(&:first)
         Compute.check(Compute.compact_staging(@ctx, ranges.flatten.pack('Q*'), ranges.size))
-        @schedules.keys.sort.each { |mode| record_schedule(mode, @schedules.fetch(mode)) }
+        @schedules.keys.sort.each do |mode|
+          if mode == 3
+            Compute.check(Compute.begin_extra(@ctx, 3))
+            @schedules[mode].ops.each do |name, params, groups|
+              Compute.record(@ctx, @kernels.fetch(name), params.pack('L16'), groups)
+            end
+            Compute.check(Compute.finish(@ctx))
+          else
+            record_schedule(mode, @schedules.fetch(mode))
+          end
+        end
       end
 
       def record_schedule(mode, s)
@@ -488,15 +516,29 @@ class Citri::Engine::Inkling2::RX7900XTX
       @model = model
       @capacity = capacity
       @embedding = Embedding.new(model)
-      @prelude = Group.new(model, layers: (0..5).to_a, initial_blocks: [], pass_slots: [(0..5).to_a],
-                           capacity: capacity, gpu_index: gpu_index)
-      parent = @prelude.ctx
-      @core_a = Group.new(model, layers: (6..11).to_a, initial_blocks: [:b0],
-                          pass_slots: [[6, 7, 8, 9, 10, 11], [24, 25, 26, 27, 28, 29], [36, 37, 38, 39, 40, 41]],
-                          capacity: capacity, gpu_index: gpu_index, parent: parent)
-      @core_b = Group.new(model, layers: (12..17).to_a, initial_blocks: %i[b0 b6],
-                          pass_slots: [[12, 13, 14, 15, 16, 17], [30, 31, 32, 33, 34, 35], [42, 43, 44, 45, 46, 47]],
-                          capacity: capacity, gpu_index: gpu_index, parent: parent)
+      @pre_a = Group.new(model, layers: [0, 1, 2, 3, 4], initial_blocks: [], pass_slots: [[0, 1, 2, 3, 4]],
+                         capacity: capacity, gpu_index: gpu_index)
+      parent = @pre_a.ctx
+      @pre_b = Group.new(model, layers: [5], initial_blocks: [:b0], pass_slots: [[5]],
+                         capacity: capacity, gpu_index: gpu_index, parent: parent)
+      @core_a1 = Group.new(model, layers: [6, 7, 8], initial_blocks: [:b0],
+                           pass_slots: [[6, 7, 8], [24, 25, 26], [36, 37, 38]],
+                           capacity: capacity, gpu_index: gpu_index, parent: parent)
+      @core_a2 = Group.new(model, layers: [9, 10], initial_blocks: %i[b0 b6],
+                           pass_slots: [[9, 10], [27, 28], [39, 40]],
+                           capacity: capacity, gpu_index: gpu_index, parent: parent)
+      @core_a3 = Group.new(model, layers: [11], initial_blocks: %i[b0 b6],
+                           pass_slots: [[11], [29], [41]],
+                           capacity: capacity, gpu_index: gpu_index, parent: parent)
+      @core_b1 = Group.new(model, layers: [12, 13, 14], initial_blocks: %i[b0 b6],
+                           pass_slots: [[12, 13, 14], [30, 31, 32], [42, 43, 44]],
+                           capacity: capacity, gpu_index: gpu_index, parent: parent)
+      @core_b2 = Group.new(model, layers: [15, 16], initial_blocks: %i[b0 b6 b12],
+                           pass_slots: [[15, 16], [33, 34], [45, 46]],
+                           capacity: capacity, gpu_index: gpu_index, parent: parent)
+      @core_b3 = Group.new(model, layers: [17], initial_blocks: %i[b0 b6 b12],
+                           pass_slots: [[17], [35], [47]],
+                           capacity: capacity, gpu_index: gpu_index, parent: parent)
       @suffix1 = Group.new(model, layers: [18, 19], initial_blocks: %i[b0 b6 b12],
                            pass_slots: [[18, 19]], capacity: capacity, gpu_index: gpu_index, parent: parent)
       @suffix2 = Group.new(model, layers: [20, 21], initial_blocks: %i[b0 b6 b12 b18],
@@ -505,11 +547,16 @@ class Citri::Engine::Inkling2::RX7900XTX
                            pass_slots: [[22, 23]], capacity: capacity, gpu_index: gpu_index, parent: parent)
       @head = Group.new(model, layers: [], initial_blocks: [], pass_slots: [[]], capacity: capacity,
                         gpu_index: gpu_index, head: true, parent: parent)
-      @groups = [@prelude, @core_a, @core_b, @suffix1, @suffix2, @suffix3, @head]
+      @groups = [@pre_a, @pre_b, @core_a1, @core_a2, @core_a3, @core_b1, @core_b2, @core_b3,
+                 @suffix1, @suffix2, @suffix3, @head]
       @last_segments = {}
     end
 
     def bits(value) = Graph.bits(value)
+
+    def reset_state!
+      @groups.each(&:reset_state!)
+    end
 
     def tau_bits(pos)
       floor = @model.arch('attention.log_scale_floor').to_f
@@ -529,38 +576,85 @@ class Citri::Engine::Inkling2::RX7900XTX
         group.write_input(:tau, tau_data)
       end
 
-      @prelude.write_input(:hidden, hidden)
-      @prelude.run(0)
-      h0 = @prelude.read_output
+      @pre_a.write_input(:hidden, hidden)
+      @pre_a.run(0)
+      h4 = @pre_a.read_output
+      @pre_b.write_input(:hidden, h4)
+      @pre_b.write_input(:b0, hidden)
+      @pre_b.run(0)
+      h0 = @pre_b.read_output
       segments = {prelude: h0}
 
       passes = []
       prev_b12 = nil
       prev_out = nil
       3.times do |pass|
-        @core_a.write_input(:hidden, h0)
-        @core_a.write_input(:b0, hidden)
+        @core_a1.write_input(:hidden, h0)
+        @core_a1.write_input(:b0, hidden)
         if pass.positive?
-          @core_a.write_input(:bank, prev_b12)
-          @core_a.write_input(:passout, prev_out)
+          @core_a1.write_input(:bank, prev_b12)
+          @core_a1.write_input(:passout, prev_out)
         end
-        @core_a.run(pass)
-        ha = @core_a.read_output
+        @core_a1.run(pass)
+        h8 = @core_a1.read_output
 
-        @core_b.write_input(:hidden, ha)
-        @core_b.write_input(:b0, hidden)
-        @core_b.write_input(:b6, h0)
+        @core_a2.write_input(:hidden, h8)
+        @core_a2.write_input(:b0, hidden)
+        @core_a2.write_input(:b6, h0)
         if pass.positive?
-          @core_b.write_input(:bank, prev_b12)
-          @core_b.write_input(:passout, prev_out)
+          @core_a2.write_input(:bank, prev_b12)
+          @core_a2.write_input(:passout, prev_out)
         end
-        @core_b.run(pass)
-        hb = @core_b.read_output
-        segments[:"pass#{pass}_a"] = ha
-        segments[:"pass#{pass}_b"] = hb
-        passes << [ha, hb]
-        prev_b12 = ha
-        prev_out = hb
+        @core_a2.run(pass)
+        h10 = @core_a2.read_output
+
+        @core_a3.write_input(:hidden, h10)
+        @core_a3.write_input(:b0, hidden)
+        @core_a3.write_input(:b6, h0)
+        if pass.positive?
+          @core_a3.write_input(:bank, prev_b12)
+          @core_a3.write_input(:passout, prev_out)
+        end
+        @core_a3.run(pass)
+        h11 = @core_a3.read_output
+
+        @core_b1.write_input(:hidden, h11)
+        @core_b1.write_input(:b0, hidden)
+        @core_b1.write_input(:b6, h0)
+        if pass.positive?
+          @core_b1.write_input(:bank, prev_b12)
+          @core_b1.write_input(:passout, prev_out)
+        end
+        @core_b1.run(pass)
+        h14 = @core_b1.read_output
+
+        @core_b2.write_input(:hidden, h14)
+        @core_b2.write_input(:b0, hidden)
+        @core_b2.write_input(:b6, h0)
+        @core_b2.write_input(:b12, h11)
+        if pass.positive?
+          @core_b2.write_input(:bank, prev_b12)
+          @core_b2.write_input(:passout, prev_out)
+        end
+        @core_b2.run(pass)
+        h16 = @core_b2.read_output
+
+        @core_b3.write_input(:hidden, h16)
+        @core_b3.write_input(:b0, hidden)
+        @core_b3.write_input(:b6, h0)
+        @core_b3.write_input(:b12, h11)
+        if pass.positive?
+          @core_b3.write_input(:bank, prev_b12)
+          @core_b3.write_input(:passout, prev_out)
+        end
+        @core_b3.run(pass)
+        h17 = @core_b3.read_output
+
+        segments[:"pass#{pass}_a"] = h11
+        segments[:"pass#{pass}_b"] = h17
+        passes << [h11, h17]
+        prev_b12 = h11
+        prev_out = h17
       end
 
       b12_final = passes.last[0]

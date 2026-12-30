@@ -4,15 +4,21 @@ layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform P {
     uint kv_base, kvec, vvec, pos, ring_size, dim;
 } p;
+#include "common.glsl"
 void main() {
+    // p.dim is the K (or V) dimension in floats; each position stores K and V
+    // as packed f16 pairs, so it occupies p.dim words.
     uint id = gl_GlobalInvocationID.x;
-    if (id >= 2u * p.dim) return;
+    if (id >= p.dim) return;
     uint pos = w[p.pos];
     uint idx = p.ring_size > 0u ? pos % p.ring_size : pos;
-    uint base = p.kv_base + idx * 2u * p.dim;
-    if (id < p.dim) {
-        w[base + id] = w[p.kvec + id];
+    uint base = p.kv_base + idx * p.dim;
+    uint half_dim = p.dim / 2u;
+    if (id < half_dim) {
+        uint d = id * 2u;
+        w[base + id] = packHalf2x16(vec2(f32_at(p.kvec + d), f32_at(p.kvec + d + 1u)));
     } else {
-        w[base + id] = w[p.vvec + id - p.dim];
+        uint d = (id - half_dim) * 2u;
+        w[base + id] = packHalf2x16(vec2(f32_at(p.vvec + d), f32_at(p.vvec + d + 1u)));
     }
 }

@@ -3,9 +3,21 @@ layout(local_size_x=64) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform P {
     uint weight, x, outv, rows, cols, qtype, row_bytes, expert_stride_bytes;
-    uint expert, scale_bits, accum, expert_ids_off, scale_off;
+    uint expert, scale_bits, accum, expert_ids_off, scale_off, tables;
 } p;
 #include "common.glsl"
+
+uint u32_at(uint off) {
+    uint shift = (off & 3u) * 8u;
+    uint w0 = w[off >> 2];
+    if (shift == 0u) return w0;
+    return (w0 >> shift) | (w[(off >> 2) + 1u] << (32u - shift));
+}
+
+int s8_at(uint off) {
+    uint b = byte_at(off);
+    return b > 127u ? int(b) - 256 : int(b);
+}
 
 // IQ4_NL lookup table, signed bytes packed little-endian.
 int iq4_value(uint nibble) {
@@ -14,33 +26,378 @@ int iq4_value(uint nibble) {
     return int(b) > 127 ? int(b) - 256 : int(b);
 }
 
-float q8_0_dot(uint row_start, uint cols) {
+float grid_u64(uint table, uint idx, uint j) {
+    uint wd = w[table + idx * 2u + (j >> 2)];
+    return float((wd >> (8u * (j & 3u))) & 255u);
+}
+
+float grid_i8(uint table, uint idx, uint j) {
+    uint wd = w[table + idx * 2u + (j >> 2)];
+    uint b = (wd >> (8u * (j & 3u))) & 255u;
+    return b > 127u ? float(int(b) - 256) : float(b);
+}
+
+float grid_u32(uint table, uint idx, uint j) {
+    uint wd = w[table + idx];
+    return float((wd >> (8u * j)) & 255u);
+}
+
+float sign_bit(uint mask, uint bit) {
+    return ((mask >> bit) & 1u) != 0u ? -1.0 : 1.0;
+}
+
+uint ksigns(uint m) {
+    return m | ((uint(bitCount(m)) & 1u) << 7u);
+}
+
+uint k4_scale(uint base, uint j) {
+    if (j < 4u) return byte_at(base + j) & 63u;
+    return (byte_at(base + j + 4u) & 15u) | ((byte_at(base + j - 4u) >> 6u) << 4u);
+}
+
+uint k4_min(uint base, uint j) {
+    if (j < 4u) return byte_at(base + j + 4u) & 63u;
+    return (byte_at(base + j + 4u) >> 4u) | ((byte_at(base + j) >> 6u) << 4u);
+}
+
+float q8_0_dot(uint off, uint cols) {
     float sum = 0.0;
     uint blocks = cols / 32u;
     for (uint b = 0u; b < blocks; ++b) {
-        uint off = row_start + b * 34u;
-        float d = half_at(off + 0u);
+        uint base = off + b * 34u;
+        float d = half_at(base);
         uint xbase = p.x + b * 32u;
-        for (uint i = 0u; i < 32u; ++i) {
-            int q = int(byte_at(off + 2u + i));
-            if (q > 127) q -= 256;
-            sum += d * float(q) * f32_at(xbase + i);
+        for (uint i = 0u; i < 32u; ++i) sum += d * float(s8_at(base + 2u + i)) * f32_at(xbase + i);
+    }
+    return sum;
+}
+
+float iq4_nl_dot(uint off, uint cols) {
+    float sum = 0.0;
+    uint blocks = cols / 32u;
+    for (uint b = 0u; b < blocks; ++b) {
+        uint base = off + b * 18u;
+        float d = half_at(base);
+        uint xbase = p.x + b * 32u;
+        for (uint i = 0u; i < 16u; ++i) {
+            uint qs = byte_at(base + 2u + i);
+            sum += d * float(iq4_value(qs & 15u)) * f32_at(xbase + i);
+            sum += d * float(iq4_value(qs >> 4)) * f32_at(xbase + 16u + i);
         }
     }
     return sum;
 }
 
-float iq4_nl_dot(uint row_start, uint cols) {
+float q2_0_dot(uint off, uint cols) {
     float sum = 0.0;
-    uint blocks = cols / 32u;
+    uint blocks = cols / 64u;
     for (uint b = 0u; b < blocks; ++b) {
-        uint off = row_start + b * 18u;
-        float d = half_at(off + 0u);
-        uint xbase = p.x + b * 32u;
-        for (uint i = 0u; i < 16u; ++i) {
-            uint qs = byte_at(off + 2u + i);
-            sum += d * float(iq4_value(qs & 15u)) * f32_at(xbase + i);
-            sum += d * float(iq4_value(qs >> 4)) * f32_at(xbase + 16u + i);
+        uint base = off + b * 18u;
+        float d = half_at(base);
+        uint xbase = p.x + b * 64u;
+        for (uint j = 0u; j < 64u; ++j) {
+            uint q = (byte_at(base + 2u + (j >> 2)) >> (2u * (j & 3u))) & 3u;
+            sum += (float(q) - 1.0) * d * f32_at(xbase + j);
+        }
+    }
+    return sum;
+}
+
+float q4_k_dot(uint off, uint cols) {
+    float sum = 0.0;
+    uint blocks = cols / 256u;
+    for (uint b = 0u; b < blocks; ++b) {
+        uint base = off + b * 144u;
+        float d = half_at(base);
+        float dmin = half_at(base + 2u);
+        uint scbase = base + 4u;
+        for (uint g = 0u; g < 4u; ++g) {
+            uint is = g * 2u;
+            float d1 = d * float(k4_scale(scbase, is));
+            float m1 = dmin * float(k4_min(scbase, is));
+            float d2 = d * float(k4_scale(scbase, is + 1u));
+            float m2 = dmin * float(k4_min(scbase, is + 1u));
+            uint qbase = base + 16u + g * 32u;
+            uint xbase = p.x + b * 256u + g * 64u;
+            for (uint l = 0u; l < 32u; ++l) {
+                uint qv = byte_at(qbase + l);
+                sum += (d1 * float(qv & 15u) - m1) * f32_at(xbase + l);
+                sum += (d2 * float(qv >> 4) - m2) * f32_at(xbase + 32u + l);
+            }
+        }
+    }
+    return sum;
+}
+
+float q5_k_dot(uint off, uint cols) {
+    float sum = 0.0;
+    uint blocks = cols / 256u;
+    for (uint b = 0u; b < blocks; ++b) {
+        uint base = off + b * 176u;
+        float d = half_at(base);
+        float dmin = half_at(base + 2u);
+        uint scbase = base + 4u;
+        uint qhbase = base + 16u;
+        for (uint g = 0u; g < 4u; ++g) {
+            uint is = g * 2u;
+            float d1 = d * float(k4_scale(scbase, is));
+            float m1 = dmin * float(k4_min(scbase, is));
+            float d2 = d * float(k4_scale(scbase, is + 1u));
+            float m2 = dmin * float(k4_min(scbase, is + 1u));
+            uint u1 = 1u << (2u * g);
+            uint u2 = 2u << (2u * g);
+            uint qbase = base + 48u + g * 32u;
+            uint xbase = p.x + b * 256u + g * 64u;
+            for (uint l = 0u; l < 32u; ++l) {
+                uint ql = byte_at(qbase + l);
+                uint qh = byte_at(qhbase + l);
+                uint lo = (ql & 15u) + ((qh & u1) != 0u ? 16u : 0u);
+                uint hi = (ql >> 4) + ((qh & u2) != 0u ? 16u : 0u);
+                sum += (d1 * float(lo) - m1) * f32_at(xbase + l);
+                sum += (d2 * float(hi) - m2) * f32_at(xbase + 32u + l);
+            }
+        }
+    }
+    return sum;
+}
+
+float q6_k_dot(uint off, uint cols) {
+    float sum = 0.0;
+    uint blocks = cols / 256u;
+    for (uint b = 0u; b < blocks; ++b) {
+        uint base = off + b * 210u;
+        float d = half_at(base + 208u);
+        for (uint n = 0u; n < 2u; ++n) {
+            uint ql = base + n * 64u;
+            uint qh = base + 128u + n * 32u;
+            uint sc = base + 192u + n * 8u;
+            uint xbase = p.x + b * 256u + n * 128u;
+            for (uint l = 0u; l < 32u; ++l) {
+                uint is = l / 16u;
+                uint qlb0 = byte_at(ql + l);
+                uint qlb1 = byte_at(ql + 32u + l);
+                uint qhb = byte_at(qh + l);
+                float q1 = float((qlb0 & 15u) | (((qhb >> 0u) & 3u) << 4u)) - 32.0;
+                float q2 = float((qlb1 & 15u) | (((qhb >> 2u) & 3u) << 4u)) - 32.0;
+                float q3 = float((qlb0 >> 4u) | (((qhb >> 4u) & 3u) << 4u)) - 32.0;
+                float q4 = float((qlb1 >> 4u) | (((qhb >> 6u) & 3u) << 4u)) - 32.0;
+                sum += d * float(s8_at(sc + is + 0u)) * q1 * f32_at(xbase + l);
+                sum += d * float(s8_at(sc + is + 2u)) * q2 * f32_at(xbase + 32u + l);
+                sum += d * float(s8_at(sc + is + 4u)) * q3 * f32_at(xbase + 64u + l);
+                sum += d * float(s8_at(sc + is + 6u)) * q4 * f32_at(xbase + 96u + l);
+            }
+        }
+    }
+    return sum;
+}
+
+float iq4_xs_dot(uint off, uint cols) {
+    float sum = 0.0;
+    uint blocks = cols / 256u;
+    for (uint b = 0u; b < blocks; ++b) {
+        uint base = off + b * 136u;
+        float d = half_at(base);
+        uint sh = u16_at(base + 2u);
+        for (uint ib = 0u; ib < 8u; ++ib) {
+            uint sl = byte_at(base + 4u + ib / 2u);
+            uint ls = ((sl >> (4u * (ib & 1u))) & 15u) | (((sh >> (2u * ib)) & 3u) << 4u);
+            float dl = d * (float(ls) - 32.0);
+            uint qbase = base + 8u + ib * 16u;
+            uint xbase = p.x + b * 256u + ib * 32u;
+            for (uint j = 0u; j < 16u; ++j) {
+                uint qs = byte_at(qbase + j);
+                sum += dl * float(iq4_value(qs & 15u)) * f32_at(xbase + j);
+                sum += dl * float(iq4_value(qs >> 4)) * f32_at(xbase + 16u + j);
+            }
+        }
+    }
+    return sum;
+}
+
+float iq2_xxs_dot(uint off, uint cols) {
+    float sum = 0.0;
+    uint blocks = cols / 256u;
+    uint table = p.tables + 0u;
+    for (uint b = 0u; b < blocks; ++b) {
+        uint base = off + b * 66u;
+        float d = half_at(base);
+        for (uint ib = 0u; ib < 8u; ++ib) {
+            uint qbase = base + 2u + ib * 8u;
+            uint aux1 = u32_at(qbase + 4u);
+            float db = d * (0.5 + float(aux1 >> 28u)) * 0.25;
+            for (uint l = 0u; l < 4u; ++l) {
+                uint idx = byte_at(qbase + l);
+                uint signs = ksigns((aux1 >> (7u * l)) & 127u);
+                uint xbase = p.x + b * 256u + ib * 32u + l * 8u;
+                for (uint j = 0u; j < 8u; ++j)
+                    sum += db * grid_u64(table, idx, j) * sign_bit(signs, j) * f32_at(xbase + j);
+            }
+        }
+    }
+    return sum;
+}
+
+float iq2_xs_dot(uint off, uint cols) {
+    float sum = 0.0;
+    uint blocks = cols / 256u;
+    uint table = p.tables + 3328u;
+    for (uint b = 0u; b < blocks; ++b) {
+        uint base = off + b * 74u;
+        float d = half_at(base);
+        for (uint ib = 0u; ib < 8u; ++ib) {
+            uint sc = byte_at(base + 66u + ib);
+            float db0 = d * (0.5 + float(sc & 15u)) * 0.25;
+            float db1 = d * (0.5 + float(sc >> 4u)) * 0.25;
+            for (uint l = 0u; l < 4u; ++l) {
+                uint qv = u16_at(base + 2u + ib * 8u + 2u * l);
+                uint idx = qv & 511u;
+                uint signs = ksigns((qv >> 9u) & 127u);
+                float db = l < 2u ? db0 : db1;
+                uint xbase = p.x + b * 256u + ib * 32u + l * 8u;
+                for (uint j = 0u; j < 8u; ++j)
+                    sum += db * grid_u64(table, idx, j) * sign_bit(signs, j) * f32_at(xbase + j);
+            }
+        }
+    }
+    return sum;
+}
+
+float iq2_s_dot(uint off, uint cols) {
+    float sum = 0.0;
+    uint blocks = cols / 256u;
+    uint table = p.tables + 1280u;
+    for (uint b = 0u; b < blocks; ++b) {
+        uint base = off + b * 82u;
+        float d = half_at(base);
+        for (uint ib = 0u; ib < 8u; ++ib) {
+            uint sc = byte_at(base + 74u + ib);
+            float db0 = d * (0.5 + float(sc & 15u)) * 0.25;
+            float db1 = d * (0.5 + float(sc >> 4u)) * 0.25;
+            uint qh = byte_at(base + 66u + ib);
+            for (uint l = 0u; l < 4u; ++l) {
+                uint qs = byte_at(base + 2u + ib * 4u + l);
+                uint idx = qs | ((qh << (8u - 2u * l)) & 0x300u);
+                uint signs = byte_at(base + 2u + 32u + ib * 4u + l);
+                float db = l < 2u ? db0 : db1;
+                uint xbase = p.x + b * 256u + ib * 32u + l * 8u;
+                for (uint j = 0u; j < 8u; ++j)
+                    sum += db * grid_u64(table, idx, j) * sign_bit(signs, j) * f32_at(xbase + j);
+            }
+        }
+    }
+    return sum;
+}
+
+float iq3_xxs_dot(uint off, uint cols) {
+    float sum = 0.0;
+    uint blocks = cols / 256u;
+    uint table = p.tables + 1024u;
+    for (uint b = 0u; b < blocks; ++b) {
+        uint base = off + b * 98u;
+        float d = half_at(base);
+        for (uint ib = 0u; ib < 8u; ++ib) {
+            uint aux = u32_at(base + 66u + ib * 4u);
+            float db = d * (0.5 + float(aux >> 28u)) * 0.5;
+            for (uint l = 0u; l < 4u; ++l) {
+                uint signs = ksigns((aux >> (7u * l)) & 127u);
+                uint idx1 = byte_at(base + 2u + ib * 8u + 2u * l);
+                uint idx2 = byte_at(base + 2u + ib * 8u + 2u * l + 1u);
+                uint xbase = p.x + b * 256u + ib * 32u + l * 8u;
+                for (uint j = 0u; j < 4u; ++j) {
+                    sum += db * grid_u32(table, idx1, j) * sign_bit(signs, j) * f32_at(xbase + j);
+                    sum += db * grid_u32(table, idx2, j) * sign_bit(signs, j + 4u) * f32_at(xbase + 4u + j);
+                }
+            }
+        }
+    }
+    return sum;
+}
+
+float iq3_s_dot(uint off, uint cols) {
+    float sum = 0.0;
+    uint blocks = cols / 256u;
+    uint table = p.tables + 512u;
+    for (uint b = 0u; b < blocks; ++b) {
+        uint base = off + b * 110u;
+        float d = half_at(base);
+        for (uint g = 0u; g < 8u; ++g) {
+            uint sc = byte_at(base + 106u + g / 2u);
+            float db = d * (1.0 + 2.0 * float((g & 1u) == 0u ? (sc & 15u) : (sc >> 4u)));
+            uint qh = byte_at(base + 66u + g);
+            for (uint l = 0u; l < 4u; ++l) {
+                uint qs0 = byte_at(base + 2u + g * 8u + 2u * l);
+                uint qs1 = byte_at(base + 2u + g * 8u + 2u * l + 1u);
+                uint idx1 = qs0 | ((qh << (8u - 2u * l)) & 256u);
+                uint idx2 = qs1 | ((qh << (7u - 2u * l)) & 256u);
+                uint signs = byte_at(base + 74u + g * 4u + l);
+                uint xbase = p.x + b * 256u + g * 32u + l * 8u;
+                for (uint j = 0u; j < 4u; ++j) {
+                    sum += db * grid_u32(table, idx1, j) * sign_bit(signs, j) * f32_at(xbase + j);
+                    sum += db * grid_u32(table, idx2, j) * sign_bit(signs, j + 4u) * f32_at(xbase + 4u + j);
+                }
+            }
+        }
+    }
+    return sum;
+}
+
+float iq1_s_dot(uint off, uint cols) {
+    float sum = 0.0;
+    uint blocks = cols / 256u;
+    uint table = p.tables + 4352u;
+    for (uint b = 0u; b < blocks; ++b) {
+        uint base = off + b * 50u;
+        float d = half_at(base);
+        for (uint ib = 0u; ib < 8u; ++ib) {
+            uint qh = u16_at(base + 34u + 2u * ib);
+            float dl = d * float(2u * ((qh >> 12u) & 7u) + 1u);
+            float delta = (qh & 0x8000u) != 0u ? -0.125 : 0.125;
+            for (uint l = 0u; l < 4u; ++l) {
+                uint idx = byte_at(base + 2u + 4u * ib + l) | (((qh >> (3u * l)) & 7u) << 8u);
+                uint xbase = p.x + b * 256u + ib * 32u + l * 8u;
+                for (uint j = 0u; j < 8u; ++j)
+                    sum += dl * (grid_i8(table, idx, j) + delta) * f32_at(xbase + j);
+            }
+        }
+    }
+    return sum;
+}
+
+float iq1_m_dot(uint off, uint cols) {
+    float sum = 0.0;
+    uint blocks = cols / 256u;
+    uint table = p.tables + 4352u;
+    for (uint b = 0u; b < blocks; ++b) {
+        uint base = off + b * 56u;
+        uint sc0 = u16_at(base + 48u);
+        uint sc1 = u16_at(base + 50u);
+        uint sc2 = u16_at(base + 52u);
+        uint sc3 = u16_at(base + 54u);
+        uint dbits = (sc0 >> 12u) | ((sc1 >> 8u) & 0xf0u) | ((sc2 >> 4u) & 0xf00u) | (sc3 & 0xf000u);
+        float d = unpackHalf2x16(dbits).x;
+        for (uint ib = 0u; ib < 8u; ++ib) {
+            uint sc = ib < 2u ? sc0 : ib < 4u ? sc1 : ib < 6u ? sc2 : sc3;
+            uint shift = 6u * (ib & 1u);
+            float dl1 = d * float(2u * ((sc >> shift) & 7u) + 1u);
+            float dl2 = d * float(2u * ((sc >> (shift + 3u)) & 7u) + 1u);
+            uint qh0 = byte_at(base + 32u + 2u * ib);
+            uint qh1 = byte_at(base + 32u + 2u * ib + 1u);
+            uint qbase = base + 4u * ib;
+            uint idx0 = byte_at(qbase + 0u) | ((qh0 << 8u) & 0x700u);
+            uint idx1 = byte_at(qbase + 1u) | ((qh0 << 4u) & 0x700u);
+            uint idx2 = byte_at(qbase + 2u) | ((qh1 << 8u) & 0x700u);
+            uint idx3 = byte_at(qbase + 3u) | ((qh1 << 4u) & 0x700u);
+            float d0 = (qh0 & 0x08u) != 0u ? -0.125 : 0.125;
+            float d1 = (qh0 & 0x80u) != 0u ? -0.125 : 0.125;
+            float d2 = (qh1 & 0x08u) != 0u ? -0.125 : 0.125;
+            float d3 = (qh1 & 0x80u) != 0u ? -0.125 : 0.125;
+            uint xbase = p.x + b * 256u + ib * 32u;
+            for (uint j = 0u; j < 8u; ++j) {
+                sum += dl1 * (grid_i8(table, idx0, j) + d0) * f32_at(xbase + j);
+                sum += dl1 * (grid_i8(table, idx1, j) + d1) * f32_at(xbase + 8u + j);
+                sum += dl2 * (grid_i8(table, idx2, j) + d2) * f32_at(xbase + 16u + j);
+                sum += dl2 * (grid_i8(table, idx3, j) + d3) * f32_at(xbase + 24u + j);
+            }
         }
     }
     return sum;
@@ -53,9 +410,23 @@ void main() {
     uint byte_base = p.weight * 4u + expert * p.expert_stride_bytes;
     uint row_start = byte_base + row * p.row_bytes;
     float sum;
-    if (p.qtype == 8u) sum = q8_0_dot(row_start, p.cols);
-    else if (p.qtype == 20u) sum = iq4_nl_dot(row_start, p.cols);
-    else sum = 0.0;
+    switch (p.qtype) {
+        case 8u: sum = q8_0_dot(row_start, p.cols); break;
+        case 20u: sum = iq4_nl_dot(row_start, p.cols); break;
+        case 42u: sum = q2_0_dot(row_start, p.cols); break;
+        case 12u: sum = q4_k_dot(row_start, p.cols); break;
+        case 13u: sum = q5_k_dot(row_start, p.cols); break;
+        case 14u: sum = q6_k_dot(row_start, p.cols); break;
+        case 23u: sum = iq4_xs_dot(row_start, p.cols); break;
+        case 16u: sum = iq2_xxs_dot(row_start, p.cols); break;
+        case 17u: sum = iq2_xs_dot(row_start, p.cols); break;
+        case 22u: sum = iq2_s_dot(row_start, p.cols); break;
+        case 18u: sum = iq3_xxs_dot(row_start, p.cols); break;
+        case 21u: sum = iq3_s_dot(row_start, p.cols); break;
+        case 19u: sum = iq1_s_dot(row_start, p.cols); break;
+        case 29u: sum = iq1_m_dot(row_start, p.cols); break;
+        default: sum = 0.0; break;
+    }
     float scale = p.scale_off != 0u ? f32_at(p.scale_off + p.expert) : uintBitsToFloat(p.scale_bits);
     float value = sum * scale;
     if (p.accum != 0u) value += f32_at(p.outv + row);

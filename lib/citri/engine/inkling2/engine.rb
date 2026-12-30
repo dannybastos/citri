@@ -5,6 +5,8 @@ require_relative 'rx7900xtx/template_json'
 require_relative 'rx7900xtx/sampling'
 require_relative 'rx7900xtx/chat'
 require_relative 'rx7900xtx/models'
+require_relative 'rx7900xtx/memory_budget'
+require_relative 'rx7900xtx/graph'
 require_relative 'rx7900xtx/native'
 require 'citri/open_ai'
 require 'citri/hf_cache'
@@ -44,6 +46,7 @@ class Citri::Engine::Inkling2::RX7900XTX
     raise ArgumentError, 'context-size must be positive' if requested_context && !requested_context.positive?
     gpu_index = gpu.nil? ? nil : integer('gpu', gpu)
     raise ArgumentError, 'GPU index must be nonnegative' if gpu_index&.negative?
+    @gpu_index = gpu_index
     @max_output_tokens = integer('max-output-tokens', max_output_tokens) if max_output_tokens
     raise ArgumentError, 'max-output-tokens must be positive' if @max_output_tokens && !@max_output_tokens.positive?
     @default_seed = integer('seed', seed) if seed
@@ -60,15 +63,14 @@ class Citri::Engine::Inkling2::RX7900XTX
     @reasoning = parse_reasoning(reasoning)
     model_path = Models.resolve(model)
     @model = Model.new(model_path)
-    if requested_context && requested_context > @model.context_length
-      raise ArgumentError, "context-size exceeds the model's #{@model.context_length} tokens"
-    end
-    @context_size = requested_context || [262144, @model.context_length].min
+    @context_size = MemoryBudget.resolve(@model, requested_context, gpu_index: gpu_index)
     @defaults = Sampling.new(reasoning: @reasoning, defaults: @model.sampling_defaults, **@sampling_options)
     @model_id = model_id || @model.name || File.basename(model_path, '.gguf')
     @vocab = Vocab.open(model_path)
     @specials = Vocab.specials(@vocab)
+    @special_ids = @specials.to_h { |id, text, _| [text, id] }
     @cache = nil
+    @graph = nil
   end
 
   def properties
@@ -106,16 +108,124 @@ class Citri::Engine::Inkling2::RX7900XTX
       ids = Vocab.tokens(@vocab, text, true, false)
       conversation = nil
     end
+    raise ArgumentError, "prompt has #{ids.size} tokens but the context holds #{@context_size}" if ids.size > @context_size
     Prepared.new(ids: ids, sampling: sampling, conversation: conversation, images: {})
   end
 
+  def graph
+    @graph ||= Graph.new(@model, capacity: @context_size, gpu_index: @gpu_index)
+  end
+
   def complete(prepared, request, limit, timings)
-    raise NotImplementedError, 'Inkling2 generation is not implemented yet (phase 2 continues in the next milestones)'
+    return ['length', 0] if limit && limit <= 0
+    engine_graph = graph
+    engine_graph.reset_state!
+    ids = prepared.ids
+    sampling = prepared.sampling
+    conversation = prepared.conversation
+    rng = Random.new(request.seed || @default_seed || Random.new_seed)
+    history = sampling.penalties? ? ids.last(Sampling::HISTORY + 1)[0...-1] : nil
+    timings.start_prompt(ids.size, 0)
+    logits = nil
+    pos = 0
+    ids.each do |id|
+      logits = engine_graph.decode_token(id, pos)
+      pos += 1
+    end
+    timings.finish_prompt
+
+    header_id = @special_ids['<|message_model|>']
+    think_id = @special_ids['<|content_thinking|>']
+    text_id = @special_ids['<|content_text|>']
+    tool_id = @special_ids['<|content_invoke_tool_json|>']
+    end_id = @special_ids['<|end_message|>']
+    model_end_id = @special_ids['<|content_model_end_sampling|>']
+    state = :between
+    field = nil
+    output = nil
+    tool_bytes = nil
+    calls = 0
+    generated = 0
+    flush = lambda do
+      output&.finish
+      output = nil
+    end
+    start_output = lambda do |new_field|
+      flush.call
+      field = new_field
+      output = Citri::OpenAI::Output.new(request.stops) { |piece| yield field, piece }
+    end
+    catch(:stop) do
+      loop do
+        override = state == :thinking ? sampling.reasoning_temperature : nil
+        id = sampling.sample_logits(logits, vocab: @model.vocab_size_unpadded, rng: rng, history: history,
+                                    temperature: override)
+        timings.record_token
+        generated += 1
+        history = (history + [id]).last(Sampling::HISTORY) if history
+        if id == model_end_id || Vocab.eog?(@vocab, id)
+          throw :stop
+        elsif id == header_id
+          state = :header_name
+        elsif id == think_id
+          start_output.call(:reasoning_content)
+          state = :thinking
+        elsif id == text_id
+          start_output.call(:content)
+          state = :content
+        elsif id == tool_id
+          flush.call
+          field = nil
+          tool_bytes = +''.b
+          state = :tool
+        elsif id == end_id
+          if state == :tool && tool_bytes
+            body = tool_bytes.force_encoding(Encoding::UTF_8).scrub
+            call = conversation&.parse_call(body)
+            if call
+              yield :tool_calls, [call.merge(index: calls)]
+              calls += 1
+            else
+              start_output.call(:content)
+              output.write(body)
+            end
+            tool_bytes = nil
+          end
+          flush.call
+          field = nil
+          state = :between
+        elsif state == :tool
+          tool_bytes << Vocab.piece(@vocab, id)
+        elsif state == :thinking || state == :content
+          unless output.write(Vocab.piece(@vocab, id))
+            output = nil
+            throw :stop
+          end
+        end
+        if limit && generated >= limit
+          flush.call
+          throw :stop
+        end
+        logits = engine_graph.decode_token(id, pos)
+        pos += 1
+      end
+    end
+    flush.call
+    reason = if limit && generated >= limit
+               'length'
+             elsif calls.positive?
+               'tool_calls'
+             else
+               'stop'
+             end
+    [reason, 0]
   end
 
   def prompt_cache = @cache
 
   def close
+    @graph&.close
+    @graph = nil
     Vocab.close(@vocab) if @vocab
     @vocab = nil
   end

@@ -14,13 +14,17 @@ void main() {
     uint pos = w[p.pos];
     uint n_keys = p.ring_size > 0u ? min(pos + 1u, p.ring_size) : (pos + 1u);
     uint start = pos + 1u - n_keys;
+    uint words_per_pos = p.n_head_kv * p.head_dim;
+    uint vi = words_per_pos + kvh * p.head_dim + d;
     float sum = 0.0;
     for (uint j = 0u; j < n_keys; ++j) {
         uint keypos = start + j;
         uint idx = p.ring_size > 0u ? keypos % p.ring_size : keypos;
         float pj = f32_at(p.probs + h * p.cap + j);
-        float v = f32_at(p.kv_base + idx * 2048u + 1024u + kvh * p.head_dim + d);
-        sum += pj * v;
+        uint base = p.kv_base + idx * words_per_pos;
+        uint word = w[base + (vi >> 1)];
+        uint hb = (word >> (16u * (vi & 1u))) & 0xffffu;
+        sum += pj * unpackHalf2x16(hb).x;
     }
     w[p.outv + h * p.head_dim + d] = floatBitsToUint(sum);
 }

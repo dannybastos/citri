@@ -20,10 +20,15 @@ void main() {
     uint distance = pos - keypos;
     uint idx = p.ring_size > 0u ? keypos % p.ring_size : keypos;
     uint kvh = h / (p.n_head / p.n_head_kv);
-    uint kbase = p.kv_base + idx * 2048u + kvh * p.head_dim;
+    uint words_per_pos = p.n_head_kv * p.head_dim;
+    uint kbase = p.kv_base + idx * words_per_pos;
     float dot = 0.0;
-    for (uint d = 0u; d < p.head_dim; ++d)
-        dot += f32_at(p.q + h * p.head_dim + d) * f32_at(kbase + d);
+    for (uint d = 0u; d < p.head_dim; ++d) {
+        uint hi = kvh * p.head_dim + d;
+        uint word = w[kbase + (hi >> 1)];
+        uint hb = (word >> (16u * (hi & 1u))) & 0xffffu;
+        dot += f32_at(p.q + h * p.head_dim + d) * unpackHalf2x16(hb).x;
+    }
     float score = dot * 0.08838834764831845; // 1 / sqrt(128)
     if (distance < p.extent) {
         float rb = 0.0;
