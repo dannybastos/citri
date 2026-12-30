@@ -32,9 +32,13 @@ e como reproduzir tudo. **Depois de qualquer compactação: reler `HANDOFF.md`
      shared nem `barrier()`; `bench-kernels.rb` ganhou
      `gemvtypes`/`moetypes`/`moesweep`).
   10. `925227a` — docs: auditoria da F2.
-  11. *(este commit)* — **F3**: multi-matvec das projeções de atenção
+  11. `d51d3a5` — **F3**: multi-matvec das projeções de atenção
       (`quant_matvec_list.comp` + descritor estático no arena + `CITRON_NO_LIST`);
       `build/test-list.rb` / `test-list-bf16.rb`.
+  12. `d44fcb3` — **F3**: corrige as entradas q/k/v nos passes de loop (bug:
+      `swa_loop`/`global` usam inputs[0..2] distintos), redução em árvore no
+      `quant_matvec_list` (bit-idêntico ao caminho não fundido) e `rmsnorm_q`
+      (norma + registros Q8_0 na mesma passada; −153 dispatches/token).
 
 ## 2. Fases: o que está pronto e o que não está
 
@@ -98,16 +102,23 @@ Feito:
   (moe_gate_up_situ 134 → 108, moe_down 75 → 71).
 - **Multi-matvec das projeções de atenção** (`quant_matvec_list.comp`):
   `ATTN_JOBS` em `graph.rb` funde as projeções que leem a mesma linha de
-  ativação (SWA: q/k/v/rel/gate/sink = 6 jobs; global: 4 + 2 + 2) num dispatch
-  com grade plana sobre a soma das linhas, descritor estático de 5 words por
-  job (`[weight, rows, row_start, qtype, row_bytes]`, alocado antes de
-  `@temp_base` e escrito em `load_weights`) e até 8 offsets de saída nos push
-  constants. `CITRON_NO_LIST=1` força os matvecs individuais (A/B). Medido:
-  decode 353 → 49 + 64 dispatches (6,2 → 4,5 ms/token), passe de 128 linhas
-  377 → 344 ms (quant_matvec 138 → 73 ms), prefill 421 tokens 1,59 s
-  (264 tok/s). Tentativa descartada: kernel `control` fundido em 1 WG por
-  linha (0,6 ms/controle: 1 WG lendo 1,2 MB de pesos F32 = sem paralelismo);
-  manter o controle em 2-3 dispatches com grade por linha de saída.
+  ativação num dispatch com grade plana sobre a soma das linhas, descritor
+  estático de 5 words por job (`[weight, rows, row_start, qtype, row_bytes]`,
+  alocado antes de `@temp_base` e escrito em `load_weights`) e até 8 offsets de
+  saída nos push constants. Variantes `swa` (não-loop: 6 jobs em inputs[0]),
+  `swa_loop` e `global` (q/rel/gate/sink → inputs[0], k(+conv) → inputs[1],
+  v(+conv) → inputs[2]). `CITRON_NO_LIST=1` força os matvecs individuais e
+  reproduz bit-a-bit o baseline; a fusão também é bit-idêntica (redução em
+  árvore igual a `quant_matvec_tiled`). Medido (sem carga externa): decode
+  quant_matvec 353 → 153 dispatches (6,2 → 4,5 ms/token), passe de 128 linhas
+  377 → 344 ms, prefill 421 tokens 1,59 s (264 tok/s). Tentativa descartada:
+  kernel `control` fundido em 1 WG por linha (0,6 ms/controle: 1 WG lendo
+  1,2 MB de pesos F32 = sem paralelismo); manter o controle em 2-3 dispatches
+  com grade por linha de saída.
+- **`rmsnorm_q.comp`**: rmsnorm + registros Q8_0 na mesma passada
+  (`s.qx_cache[out] = qx`), usada nas attn norms, `ffn_norm` e `output_norm`;
+  remove ~153 dispatches de `quantize_x` por token. Decode: 2404 → 2051
+  dispatches/token no total.
 - **Kernels pequenos**: `rmsnorm`, `mix`, `f32matvec_tiled` com 256 threads e
   `subgroupClusteredAdd` (1 barreira em vez de 6–7);
   `router_topk` com `subgroupClusteredMax`+`Min`;
@@ -175,9 +186,10 @@ add_scaled 4,0% · conv 3,4% · quantize_x/l2clip/attn_*/control_apply ~1-3% cad
 por grupo (ms/run): pre_a 2,30 pre_b 0,55 core_a1 4,92 core_a2 3,27 core_a3 1,78
 core_b1 4,88 core_b2 3,30 core_b3 1,71 suffix1..3 ~0,78 head 0,93
 ```
-Descargas por token (`/tmp/hist3.rb`-like): rmsnorm 393, f32matvec_tiled 336,
-quantize_x ~249, conv 192, l2clip 144, mix 120, control_apply 96, add_scaled 88,
-quant_matvec_list 64, quant_matvec_tiled 49, MoE 48×3+48, attn_* 144.
+Despachos por token (`/tmp/hist3.rb`): f32matvec_tiled 336, rmsnorm 240 +
+rmsnorm_q 153, conv 192, l2clip 144, mix 120, quant_matvec_list 104,
+control_apply 96, quantize_x 96, add_scaled 88, quant_matvec_tiled 49, MoE
+48×3+48, attn_* 144 → 2051 no total (eram 2404).
 (baseline F2: 68,0 ms/run; quant_matvec_tiled 22,8, rmsnorm 10,5, router_topk 3,1,
 mix 8,2, f32matvec_tiled 5,5.)
 

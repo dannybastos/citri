@@ -734,6 +734,17 @@ echo "The capital of France is" | ruby -Ilib bin/citri -e Inkling2 \
        considerar WMMA/cooperative matrix (matrizes) em vez de micro-tiles
        escalares — o ganho de 10–50× do F3 provavelmente vem dos matrix cores
        e de fusões, não do `switch` de tipo.
+19. **Fusão de projeções e os passes de loop (bug pego pela comparação
+    bit-a-bit)**: no multi-matvec, `attn_k`/`attn_v` só compartilham a norma
+    com `attn_q` nas camadas SWA *fora* dos passes de loop; nos passes 1/2
+    (`loop_ctx`) `inputs = att_in.map { rmsnorm }` são três linhas distintas
+    (como nas camadas globais). Agrupar tudo em `inputs[0]` degradava os
+    logits em 1–10% **sem mexer no top-1** — só apareceu ao comparar os
+    logits byte a byte contra o caminho não fundido (`CITRON_NO_LIST=1`).
+    Lição: valide fusões com `compare-logits` (relL2 = 0) contra o caminho
+    antigo, não só top-1; e iguale a ordem de redução (o `subgroupClusteredAdd`
+    vs árvore de 64 threads dá ~1e-7 por matvec, que vira 1–2% nos logits
+    pelos flips de MoE).
 18. **O que de fato acelerou (F3, lições para os próximos kernels)**:
     1. *Paralelismo por chunk de 32 colunas*: os kernels por linha tinham 64
        threads para `cols/256` blocos (9 threads ativos em 2304 colunas!);
@@ -979,10 +990,11 @@ Implementado e validado no R9700 (detalhes em §6 e números em §8).
 Baseline (F2): decode 64,6 ms/token (15,5 tok/s), prefill 421 tokens 9,35 s
 (50 tok/s), lote/WIDTH=16 417,6 ms, ~2200 dispatches/passe de 128 linhas e
 ~2500/token, 12 dos 14 tipos GGUF em caminho escalar F32.
-Estado atual (ver §8): decode 37,7 ms/token (26,5 tok/s), prefill 264 tok/s,
-lote/WIDTH=16 ~96 ms, lote/WIDTH=128 344 ms, 13 tipos em caminho inteiro/dp4a
+Estado atual (ver §8): decode ~37,7 ms/token (26,5 tok/s), prefill ~264 tok/s,
+lote/WIDTH=16 ~96 ms, lote/WIDTH=128 ~344 ms, 13 tipos em caminho inteiro/dp4a
 (`quant_int.glsl`), projeções de atenção fundidas (`quant_matvec_list`),
-`CITRON_SCALAR=1`/`CITRON_NO_LIST=1` para A/B.
+`CITRON_SCALAR=1`/`CITRON_NO_LIST=1` para A/B; logits bit-idênticos ao
+baseline pré-fusão.
 
 - [x] **Perfilar por kernel antes de otimizar**: timestamps por dispatch
       (`Compute.begin_prompt`, `Group#op_names`/`#last_times`,
@@ -1029,9 +1041,14 @@ lote/WIDTH=16 ~96 ms, lote/WIDTH=128 344 ms, 13 tipos em caminho inteiro/dp4a
       dispatches (6,2 → 4,5 ms/token); passe de 128 linhas: 121 → 16,8 + 55,6
       ms; prefill 421 tokens 1,63 → 1,59 s (264 tok/s); logits bit-idênticos ao
       caminho não fundido (`build/test-list.rb` valida o kernel).
-- [ ] fusions restantes: `rmsnorm+quantize_x` (remove ~200 dispatches/token),
-      `sigmoid_mul+quantize_x`, `router_topk+situ`, e um kernel fundido para o
-      `control` de loop (2 rmsnorm + 3 matvecs F32 + apply = 576
+- [x] **`rmsnorm` + `quantize_x`** (`rmsnorm_q.comp`): a norma escreve o F32 e
+      os registros Q8_0 na mesma passada e registra `s.qx_cache[out]`; usada
+      nas attn norms (SWA/global), `ffn_norm` e `output_norm` — remove ~153
+      dispatches de `quantize_x` por token (249 → 96) e uma releitura da
+      linha. Decode: 2404 → 2051 dispatches/token ao todo (incluindo o
+      multi-matvec e a correção dos passes de loop, ver lição 19).
+- [ ] fusions restantes: `sigmoid_mul+quantize_x`, `router_topk+situ`, e um
+      kernel para o `control` de loop (2 rmsnorm + 3 matvecs F32 + apply = 576
       dispatches/token; a tentativa de 1 WG por linha sobre 1,2 MB de pesos
       regrediu para 0,6 ms/controle — precisa de grade por linha de saída em
       2-3 dispatches, não 1).
