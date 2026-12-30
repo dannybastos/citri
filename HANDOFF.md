@@ -2,32 +2,32 @@
 
 Documento de passagem de turno escrito em 30/12/2026 no branch
 `inkling2-engine` de `/home/deck/iaEngines/citri`. Contexto principal está em
-`INKLING2.md` (arquitetura, decisões, lições 1–17, checklist de fases §13).
+`INKLING2.md` (arquitetura, decisões, lições 1–18, checklist de fases §13).
 Este arquivo resume o estado exato do trabalho, o que foi medido, o que falta
 e como reproduzir tudo. **Depois de qualquer compactação: reler `HANDOFF.md`
 (este arquivo) e as seções §8, §9, §13 do `INKLING2.md`.**
 
 ## 1. Estado do repositório
 
-- Branch `inkling2-engine`, árvore limpa exceto `.agents/` (não versionado)
-  e scripts de apoio em `build/` (gitignored).
-- Commits desta sessão (do mais antigo ao HEAD):
+- Branch `inkling2-engine`, árvore limpa exceto `.agents/` (não versionado) e
+  scripts de apoio em `build/` (gitignored). Todos os binários nativos e
+  SPIR-V (`build/citri-native-inkling2/*.so`, `build/inkling2/*.spv`, 26
+  shaders) estão recompilados com o estado atual.
+- Commits da sessão (do mais antigo ao HEAD):
   1. `af2aad4` … `6048016` — sessão anterior (motor Inkling2 M0–M5, `INKLING2.md`).
   2. `ab66247` — **F1**: prompt/session cache (`PromptCache` do core).
   3. `96d07ea` — **F2**: prefill em lote (potências de dois até 128 linhas).
-  4. `baaeb13` — docs: lição 17 (tentativa de tile escalar regrediu).
-  5. `b319f92` — docs: lição 17 ampliada (especialização por tipo regrediu em
-     `moe_gate_up_situ`) + plano de profiling/WMMA.
-  6. *(não commitado ainda no momento em que este arquivo foi escrito)* —
-     infraestrutura de profiling por kernel: `src/compute.c`
-     (`citri_begin_prompt` aceita modo 0, `citri_last_times` lê `capacity`
-     timestamps, `timed_dispatches` zera a cada schedule cronometrado),
-     `Group#op_names/#last_times`, `record_schedule` usa `begin_prompt`,
-     `build/profile-ops.rb`. **Verifique com `git log --oneline -3` e
-     `git status`; se ainda não commitado, commitar antes de anything.**
-- Binários nativos (`build/citri-native-inkling2/*.so`,
-  `build/citri-native/*.so`) e SPIR-V (`build/inkling2/*.spv`, 26 shaders)
-  recompilados localmente com as mudanças de `src/compute.c` e shaders do F2.
+  4. `b920868` — infraestrutura de profiling por kernel + este `HANDOFF.md`.
+  5. `320b4e9` — **F3**: caminho inteiro (`dp4a`) + ativação Q8 por chunk de 32
+     colunas para os 13 tipos quantizados (`shaders/inkling2/quant_int.glsl`,
+     `quantize_x` com registros de 10 words); head via `quant_matvec_tiled`;
+     `fast_quant?` = `INT_TYPES` (13) com `CITRON_SCALAR=1` para rollback.
+  6. `8b18b96` — **F3**: `rmsnorm`/`mix`/`f32matvec_tiled` com 256 threads +
+     `subgroupClusteredAdd`; F32 2304×64 (controles de loop) via tiled.
+  7. `d4ea844` — **F3**: MoE agrupado no decode (grade linha × slot, `ids` no
+     lugar de `order`, sem `moe_plan`) + redução por subgroup nos dois MoE.
+  8. `d827af8` — **F3**: `router_topk` com `subgroupClusteredMax/Min`;
+     `f32matvec_tiled` com grade `rows × ceil(batch/16)`.
 
 ## 2. Fases: o que está pronto e o que não está
 
@@ -40,154 +40,154 @@ e como reproduzir tudo. **Depois de qualquer compactação: reler `HANDOFF.md`
 - `Target` (`rx7900xtx/target.rb`): `tokens`, `position`, `step`, `prefill`
   (delega a `Graph#prefill`), `snapshot`, `rewind`.
 - `PromptCache < Citri::PromptCache` (`rx7900xtx/prompt_cache.rb`):
-  `fingerprint` (modelo + `state #{state_bytes}`), `allocate`, `bind`
-  (Graph preguiçoso; `restore_state(nil)` zera a cada novo `Target`),
-  `prefill_segment`, `decode` (sampling com `Sampling#stream_temperature`),
-  `release_device` (descarta `@target`, mantém pesos), `close`.
+  `fingerprint` (modelo + `state #{state_bytes}`), `allocate`, `bind`,
+  `prefill_segment`, `decode`, `release_device`, `close`.
 - `engine.rb`: `@cache = PromptCache.new(...)`; `complete` delega a
-  `@cache.generate` e mantém a máquina de tokens; `prompt_cache = @cache`.
-- Validação: `build/gen-cache-check{,2,3,4}.rb` (frio = direto; quente/irmão/
-  park-resume idênticos; arquivo `/slots` 375 MB; `cache_n=19/20`); decode
-  bit-idêntico ao `build/inkling2-ref/das-actual.bin` e `reference-logits`.
+  `@cache.generate`; `prompt_cache = @cache`.
+- Validação: `build/gen-cache-check{,2,3,4}.rb`; decode bit-idêntico ao
+  `build/inkling2-ref/das-actual.bin` (antes de F3 — ver §3 a mudança de
+  numérica esperada).
 
 ### F2 (concluída, `96d07ea`) — prefill em lote
-- Modos: `Compute::Mode.pass(pass, rows)` = subtipo `pass*16 + log2(rows)` do
-  kind `PREFILL` (`CITRI_SUBTYPES` 64 em `src/compute.h`; Qwen4 mantém 13 em
-  `qwen4/rx7900xtx/{compute.rb, qwen4.rb, qwen4_prompt_graph.rb}`); reset = 63.
-- Kernels por linha: `quant_matvec_tiled`/`f32matvec_tiled` (`batch`, tiles de
-  16), `f32matmul`, `quantize_x` (`rows` + `qx` por linha via `block_dot_at`),
-  `rmsnorm` (`out_stride`), `l2clip` (`wrows` + `tau` por linha), `conv`
-  (`rows`), `mix`, `router_topk` (1 WG/linha), `situ` (`rows`), `kv_store`
-  (`rows`), `attn_rows` (online softmax por linha×head), MoE agrupado
-  (`moe_plan`, `moe_gate_up_situ`, `moe_down`, `moe_combine`).
-- `Graph`/`Group`: `prepare!` cria schedules + arena + contexto; `upload!` e
-  `record!` em fases (links precisam de todos os `local_buffer`); temporárias
-  da mesma base `@temp_base` com `release` por camada e arena pelo `peak`
-  (`CITRI_INK_CAPTURE` desliga a reutilização); `alt_output` em `core_a3`/
-  `core_b3` (saída alternativa nos passes ímpares); `wire_batch_links` +
-  `Compute.link` (só `pre_a` recebe host: `hidden`=emb, `pos`, `tau`);
-  `run_batch` = 5 submissões (prelude, 3 passes×6 core, sufixo), sem leitura
-  ao host; `Graph#prefill(ids, pos)` em potências de dois (1 restante →
-  `decode_token` descartando logits); `Max capacity` 299 397 com batch 128
-  (default 262 144 cabe).
-- `MemoryBudget.prefill_batch` (default 128, `CITRON_PREFILL_BATCH` potência de
-  dois ≤ 256), custo `6 MiB/linha` VRAM + `640 KiB/linha` no maior grupo.
+- Modos `Compute::Mode.pass(pass, rows)` = subtipo `pass*16 + log2(rows)`;
+  `CITRI_SUBTYPES` 64 em `src/compute.h` (Qwen4 mantém 13 em
+  `qwen4/rx7900xtx/{compute.rb,qwen4.rb,qwen4_prompt_graph.rb}`).
+- Kernels multi-linha (`batch`), `@temp_base` com release por camada e arena
+  pelo `peak`, `alt_output` em `core_a3`/`core_b3`, `wire_batch_links` +
+  `Compute.link` (só `pre_a` recebe host), `run_batch` em 5 submissões,
+  `Graph#prefill` em potências de dois; `MemoryBudget.prefill_batch` (default
+  128, `CITRON_PREFILL_BATCH`).
 - Validação: `build/gen-prefill-check{,2,3,4,5}.rb`,
   `build/gen-prefill-cache-check.rb`, `build/gen-prefill-bench.rb`,
-  `build/gen-arena-size.rb`; testes `test/inkling2_prefill_test.rb`,
-  `test/inkling2_prompt_cache_test.rb` (grafo falso com `prefill`),
-  `test/inkling2_generation_test.rb` (grafo falso com `prefill`).
-- Números (R9700, IQ3_S): 421 tokens → decode token a token 18,4 s
-  (22,9 tok/s) vs lote 9,35 s (~50 tok/s); ponta a ponta `bin/citri` 434
-  tokens `prefill 434 tokens (44,4 tok/s)`; lote × decode: top-1 igual em 5
-  prompts, `relL2` 1–4e-2 por flips de MoE (com `qx` dos dois lados e caminho
-  F32 dos dois lados a diferença é 3e-5; lote 2 = lote 4 bit a bit).
+  `build/gen-arena-size.rb`; testes `test/inkling2_{prefill,prompt_cache,
+  generation}_test.rb`.
 
-### F3 (em andamento) — otimização de kernels
-Feito até agora:
-- **Profiling por kernel** (novo, ver §3): `build/profile-ops.rb` mede ms por
-  op no decode e no lote via status de timestamps.
-- Tentativas que **regrediram e foram revertidas** (lição 17 do `INKLING2.md`):
-  1. `block_dot_tile` genérico (decodifica 1 peso para até 16 linhas com
-     `xb[16]`/`acc[16]`): correto (16 tipos validados em
-     `build/test-quant-batch.rb`, rel ~1e-7) mas 50 → 19–26 tok/s (arrays
-     locais + switch no codegen).
-  2. Especialização `layout(constant_id=0) const uint QTYPE` +
-     `Compute.add_variant` por tipo: `quant_matvec*` sem ganho; `moe_down`
-     ok; `moe_gate_up_situ` **4× mais lento** (inlining duplo do decoder
-     estoura registradores). Revertido.
-- **Conclusão do perfil (nova)**: ver §3 — o maior alvo no lote é
-  `moe_gate_up_situ` (31,6%), seguido de `quant_matvec_tiled` (28,7%) e das
-  ops F32 do loop control (16,4%). No decode: `quant_matvec_tiled` (40,8%),
-  `mix` (13,4%), head `quant_matvec` (12,7%), `rmsnorm` (6,9%).
+### F3 (em andamento, `320b4e9`…`d827af8`) — otimização de kernels
+Feito:
+- **Profiling por kernel**: `build/profile-ops.rb` (`PROFILE=decode|batch`,
+  `WIDTH`, `N`) e `build/bench-kernels.rb` (kernels isolados, 200 repetições,
+  wall/N). `CITRI_PROFILE_PROMPT=1` / `CITRI_PROFILE=1` ligam os timestamps por
+  dispatch (`Compute.begin_prompt`, `Group#op_names`/`#last_times`).
+- **Caminho inteiro (dp4a) para todos os tipos quantizados** (`quant_int.glsl`):
+  `load_chunk(qtype, base, c, ch)` decodifica um chunk de 32 elementos em 8
+  words int8 + multiplicadores (`f`, `m`); `chunk_dot(ch, qxbase)` faz 8
+  `dotPacked4x8EXT` contra o registro Q8_0 de ativação (`[d][8 words][bsum]`,
+  10 words por 32 colunas, escrito por `quantize_x`).
+  Tipos: Q8_0, IQ4_NL, Q2_0, Q4_K, Q5_K, Q6_K, IQ4_XS, IQ1_S, IQ2_XXS/XS/S,
+  IQ3_XXS/S. F16/BF16/IQ1_M/Q2_K/Q3_K ficam escalares.
+- **Paralelismo por chunk** nos matvecs: `quant_matvec_tiled`, `moe_gate_up_situ`,
+  `moe_down` distribuem `cols/32` chunks pelos 64 threads (antes só `cols/256`
+  blocos — 9 threads úteis em 2304 colunas) e decodificam o chunk de peso 1×
+  por tile de linhas (16 no matvec, 8/16 no MoE). Caminho escalar F32 mantido
+  como fallback (`qx == 0`).
+- **Head**: com `qx != 0` usa `quant_matvec_tiled` (201k workgroups); o kernel
+  full-row é 4,6× mais lento no caminho inteiro.
+- **MoE no decode**: `moe_batch` também para rows == 1 (grade linha × slot,
+  `ids` como ordem, sem `moe_plan`); 32 → 5 dispatches por execução de camada.
+- **Kernels pequenos**: `rmsnorm`, `mix`, `f32matvec_tiled` com 256 threads e
+  `subgroupClusteredAdd` (1 barreira em vez de 6–7);
+  `router_topk` com `subgroupClusteredMax`+`Min`;
+  `f32matvec_tiled` com grade `rows × ceil(batch/16)`.
+- **Validação**: `build/quant-int-ref.cpp` + `build/test-quant-int.rb` (13
+  tipos × batch 1/2/full-row, rel ~5e-8 contra a referência desquantizada do
+  ggml), `build/test-quant-batch.rb` (escalar, 16 tipos, ~1e-7), logits
+  (top-1 igual ao `reference-logits` e ao caminho escalar; relL2 0,4–3% por
+  flips de MoE), paridade de prefill em 5 prompts (`gen-prefill-check5.rb`),
+  `CITRON_SCALAR=1` reproduz o baseline escalar (relL2 ≤2e-5, top-1 igual).
 
 Restante de F3 (ver §5):
-- caminho inteiro (`dp4a`/Q8 ativ.) para os tipos não-Q8_0/IQ4_NL — evidência
-  forte: `moe_down` (IQ4_NL, qx) custa 0,71 ms vs `moe_gate_up_situ` (tipo
-  escalar) 2,76 ms no mesmo tamanho; `quant_matvec_tiled` escalar ~0,34 ms.
-- matvec do head (200 058×2304) = 3,7 ms/token no decode (12,7%) → WMMA/tiled
-  melhor ou dividir em mais workgroups.
-- `mix` 82 µs cada (48/token = 13,4% decode): kernel de 5 estados × n_embd com
-  reduções shared; candidato a otimizar/fundir.
-- `rmsnorm` 6,9% decode / 8,3% lote (81/392 dispatches/token): fundir com
-  `quantize_x` (padrão Qwen4 `qwen4_norm_prepare`) e/ou com o matvec.
-- `f32matvec_tiled`/`f32matmul` 16,4% no lote (loop controls): `f32matmul`
-  0,16 ms para 2304×64 é lento (threads leem x repetidamente / baixa
-  ocupância) — inspects/otimizar.
-- links device→device para o decode (hoje 24 submissões + cópias host/token =
-  ~1,5 k dispatches/token; usar os mesmos links do lote quando
-  `CITRI_INK_CAPTURE` não estiver setado; preservar `@last_segments` se der).
-- atenção para contexto longo (hoje `attn_rows`/`attn_*` escalares; só ~1% em
-  contexto curto, mas cresce O(n_keys); perfil com prompt longo `N=2048+`).
-- perfil de ops com prompt longo/lote 128 (o profile atual usa WIDTH=16 por
-  causa do limite MAX_TIMESTAMPS=8192 = 4096 dispatches por contexto; com
-  batch maior, os schedules gravados depois passam do limite e não são
-  cronometrados).
+- WMMA/cooperative matrix (gfx11/gfx12) para os matvecs quantizados — o ganho
+  restante de 5–10× está na decodificação do chunk de peso (~40–90 instr por
+  32 pesos) e no dp4a.
+- Fusions para cortar dispatches (~2200 por passe de 128 linhas, ~2500/token,
+  ~5 µs de barreira por dispatch): `rmsnorm+quantize_x`, `sigmoid_mul+
+  quantize_x`, matvecs de atenção que compartilham o mesmo `qx` (q/k/v/gate/
+  rel/sink em um dispatch), `router_topk+situ`.
+- Atenção para contexto longo (`attn_rows` é O(n_keys) por linha×head; falta
+  perfil com N=2048+).
+- Links device→device no decode (hoje 24 submissões + cópias host/token).
+- Otimizações locais ainda abertas: `moe_gate_up_situ`/`moe_down` (lote e
+  decode) são limitados por latência da decodificação (1–2 chunks em voo por
+  thread); Q2_0 usa expansão SWAR (11 ops/4 elementos) e poderia usar uma LUT
+  (256×4 B) anexada a `build/iq-tables.bin`.
 
-## 3. Profiling por kernel (novo)
+## 3. Profiling por kernel — números atuais
 
 Comandos:
 ```sh
 cd /home/deck/iaEngines/citri
 RUBYLIB=lib PROFILE=decode N=5 ruby build/profile-ops.rb
 RUBYLIB=lib PROFILE=batch WIDTH=16 N=80 ruby build/profile-ops.rb
+RUBYLIB=lib PROFILE=batch WIDTH=128 N=130 ruby build/profile-ops.rb   # um passe de 128 linhas
+RUBYLIB=lib ruby build/bench-kernels.rb [rmsnorm mix f32matmul f32matvec_tiled gemv topk moe overhead]
 ```
-- Env `CITRI_PROFILE_PROMPT=1` faz `record_schedule` chamar
+- `CITRI_PROFILE_PROMPT=1` faz `record_schedule` chamar
   `Compute.begin_prompt(ctx, mode)` (em vez de `begin_extra`) e `create_context`
-  passa `profile_decode=1` (timers); `begin_prompt` nomeia o schedule para
-  `c->profile_mode`, então **todos** os schedules de todos os grupos gravam
-  timestamps. (Sem `CITRI_PROFILE_PROMPT`, `begin_prompt` = `begin_extra` e
-  nada muda.)
-- Mudanças no C (shared com Qwen4, revisadas):
-  - `citri_begin_prompt`: modo 0 (decode, cmd buffer inicial) só ajusta
-    `profile_mode`/zera contador/reseta pool e retorna OK (não chama
-    `begin_extra`).
-  - `citri_begin_extra`/`citri_begin_prompt` (reset cronometrado):
-    `c->timed_dispatches = 0` (contagem por schedule; era cumulativa e
-    desalinhava os índices do pool após o reset).
-  - `citri_last_times`: lê exatamente `capacity` queries (o pool foi resetado
-    pelo último schedule; não usa mais `timed_dispatches > capacity`).
-  - `Compute.last_ticks` (Qwen4) inalterado exceto por `timed_dispatches`
-    agora ser por schedule — para o Qwen4 (um schedule cronometrado por
-    contexto) o comportamento é o mesmo; `test/engine_prompt_cache_test.rb`
-    continua com as 2 falhas + 3 erros pré-existentes (ver §4).
-- Ruby: `Group#op_names(mode)`, `Group#last_times(count)`;
-  `build/profile-ops.rb` executa decode manualmente (usa `run_group` via
-  `send`, orquestração host: só vale para `rows == 1`) ou as 5 chains do lote
-  e agrega ms por op.
+  passa `profile_decode=1`. `citri_begin_prompt` (modo 0 = decode) só ajusta o
+  `profile_mode`/zera contador/reseta o pool. `timed_dispatches` é zerado por
+  schedule cronometrado e `citri_last_times` lê `capacity` queries — passe
+  exatamente `op_names(mode).size` do schedule recém-executado.
+- `WIDTH=128` funciona para orçamento de timestamps porque o pool é resetado
+  por schedule (mesmo assim `pre_a` tem 168 ops × 21 schedules; se algum
+  schedule passar de 4096 dispatches, use WIDTH=16).
+- Atenção ao ler os números: os timestamps não incluem os gaps entre
+  `run_chain` (o passe real de 128 linhas é ~520 ms medido na parede, o
+  somatório do perfil dá ~407 ms); use `gen-prefill-bench.rb` para o número
+  final.
 
-Resultados atuais (R9700, IQ3_S, prompt curto, 5 runs decode / 4 runs lote
-WIDTH=16 — com overhead de timestamps):
+### R9700, IQ3_S — perfil decode (1476 → ~2500 dispatches/token, 26,7 ms/run)
+```
+quant_matvec_tiled  23,0%  (353× 0,017 ms)
+rmsnorm             14,5%  (393× 0,010 ms)
+moe_down            10,1%  (48× 0,056 ms)   <- Q2_0/IQ4_NL por job (grade linha×slot)
+moe_gate_up_situ     9,6%  (48× 0,054 ms)   <- IQ1_S/IQ2/IQ3
+f32matvec_tiled      9,5%  (336× 0,008 ms)
+mix                  8,6%  (120× 0,019 ms)
+add_scaled 3,7% · quantize_x 3,3% (249×) · conv 3,1% · control_apply/l2clip/attn_* ~1%
+por grupo (ms/run): pre_a 2,38 pre_b 0,45 core_a1 4,99 core_a2 3,36 core_a3 1,79
+core_b1 5,09 core_b2 3,44 core_b3 1,79 suffix1..3 ~0,85 head 0,85
+```
+(baseline F2: 68,0 ms/run; quant_matvec_tiled 22,8, rmsnorm 10,5, router_topk 3,1,
+mix 8,2, f32matvec_tiled 5,5.)
 
-Decode (29,2 ms/run; 1476 dispatches/token):
+### R9700, IQ3_S — perfil lote WIDTH=16 (96,4 ms/run para 16 linhas)
 ```
-quant_matvec_tiled  40,8%  (560× 0,021 ms)
-mix                 13,4%  (48× 0,082 ms)
-quant_matvec        12,7%  (1× 3,714 ms)   <- head output.weight
-rmsnorm              6,9%  (81× 0,025 ms)
-f32matvec_tiled      5,5%  (24× 0,066 ms)
-router_topk          5,4%  (24× 0,066 ms)
-add_scaled           5,2%  (44× 0,034 ms)
-situ                 2,3%  (192× 0,003 ms)
-quantize_x           2,0%  (179× 0,003 ms)
-conv                 1,9%  (96× 0,006 ms)
-attn_scores 1,1% · l2clip 1,1% · kv_store 0,8% · attn_softmax/values 0,4%
-por grupo (ms/run): pre_a 5,25 pre_b 1,02 core_a1 3,07 core_a2 2,10
-core_a3 1,10 core_b1 3,24 core_b2 2,22 core_b3 1,20 suffix1..3 ~2,0 head 3,85
+moe_gate_up_situ  28,0%  (48× 0,562 ms)
+quant_matvec_tiled 20,2% (352× 0,055 ms)
+moe_down          18,1%  (48× 0,363 ms)
+f32matvec_tiled   10,0%  (336× 0,029 ms)
+rmsnorm            9,0%  (392× 0,022 ms)
+router_topk 3,2% · mix 2,2% · attn_rows 2,2% · kv_store 1,9% · conv 1,7% · quantize_x 1,5%
 ```
-Lote WIDTH=16 (418,9 ms/run para 16 linhas = 26,2 ms/linha):
+(baseline F2: 417,6 ms/run; moe_gate_up_situ 132, quant_matvec_tiled 120,
+moe_down 34, f32matvec_tiled 37,6, f32matmul 31, rmsnorm 34,7.)
+
+### R9700, IQ3_S — perfil lote WIDTH=128 (407 ms por passe de 128 linhas)
 ```
-moe_gate_up_situ  31,6%  (48× 2,762 ms)  <- tipo escalar (não-qx)
-quant_matvec_tiled 28,7% (352× 0,341 ms)
-f32matvec_tiled   9,0%   (144× 0,261 ms)
-rmsnorm           8,3%   (392× 0,088 ms)
-moe_down          8,1%   (48× 0,709 ms)  <- IQ4_NL com qx (4× mais rápido que gate_up)
-f32matmul         7,4%   (192× 0,162 ms) <- gain/forget 2304×64
-mix 2,4% · router_topk 0,9% · add_scaled 0,8% · kv_store 0,6% · attn_rows 0,6%
-conv 0,5% · control_apply 0,4% · l2clip 0,2% · moe_plan 0,2%
+moe_gate_up_situ  33,2%  (48× 2,81 ms)
+quant_matvec_tiled 29,7% (352× 0,344 ms)
+moe_down          18,3%  (48× 1,55 ms)
+f32matvec_tiled    5,9%  (336× 0,072 ms)
+attn_rows          4,3%  (48× 0,36 ms)
+conv 1,9% · quantize_x 1,9% (248×) · moe_plan 1,1% · mix 0,6% · kv_store 0,4%
 ```
-(números com overhead de timestamps; sem profiling: decode ~22,9 tok/s,
-lote ~45–50 tok/s.)
+(baseline F2 neste modo: 506 ms.)
+
+### Benchmarks isolados (`build/bench-kernels.rb`, ms por dispatch)
+```
+fill_zero (overhead de dispatch)  0,005
+rmsnorm       rows 1/16/128       0,013 (era 0,041)
+mix           rows 1/16           0,035 (era 0,165)
+router_topk   rows 1/16, n_used 8 0,019 (era 0,157)
+f32matvec_tiled 64x4608 batch 16  0,097 (era 0,283)
+f32matvec_tiled 128x2304 batch 16 0,038 (era 0,121)
+f32matvec_tiled 2304x64 batch 16  0,025 (era 0,034; f32matmul era 0,235)
+f32matmul     2304x64 batch 16    0,235  (só p/ comparar: não é mais emitido)
+quant_matvec_tiled 3072x2304 Q4_K batch 1/16  0,027 / 0,082
+moe_gate_up_situ 128 experts, 1 job/expert    0,897  (132 MB de pesos)
+moe_gate_up_situ 128 experts, 8 jobs/expert   1,883
+moe_down         128 experts, 1 job/expert    0,489
+```
 
 ## 4. Build, testes e validação (comandos)
 
@@ -196,9 +196,10 @@ cd /home/deck/iaEngines/citri
 # C (shared): recompilar AMBOS quando mexer em src/ ou ext/citri/common/
 cmake --build build/citri-native-inkling2 --parallel 8 --target citri_inkling2_rx7900xtx
 cmake --build build/citri-native          --parallel 8 --target citri_qwen4_rx7900xtx
-# shaders Inkling2 (26 .comp)
+# shaders Inkling2 (26 .comp; quant_int.glsl entra como dependência)
 make -f ext/citri/engine/inkling2/rx7900xtx/shaders.mk -j 8 all
-# (rake native / rake shaders / rake compile fazem tudo)
+# checagem rápida de regressão de codegen (lição 18): deve dar 0
+spirv-dis build/inkling2/quant_matvec_tiled.spv | grep -c Function__arr
 
 # testes (sem modelo):
 for f in test/inkling2_*_test.rb test/launcher_test.rb; do RUBYLIB=lib ruby "$f"; done
@@ -213,28 +214,35 @@ preset default). IQ4_NL local em
 `~/iaModels/llama.cpp/models--ggml-org--Inkling-2-Mini-GGUF/snapshots/e8a2cecf0e78914f07cc27b9be711a9b2c7561d9/Inkling-2-Mini-IQ4_NL.gguf`.
 
 Scripts em `build/` (gitignored, recriáveis):
-- `gen-cache-check{,2,3,4}.rb` — validação F1 (cache/sessões/arquivo/arena).
-- `gen-prefill-check.rb` (paridade lote×decode 2 prompts),
-  `gen-prefill-check2/3/4.rb` (qx isolado, subconjuntos),
-  `gen-prefill-check5.rb` (5 prompts top-1/top-5), `gen-prefill-cache-check.rb`
-  (cache+lote), `gen-prefill-bench.rb` (N=421), `gen-prefill-decode-bench.rb`,
-  `gen-arena-size.rb`, `gen-dump-ops.rb`, `gen-prefill-dump.rb` (logits p/
-  comparar antes/depois), `test-quant-batch.rb` (16 tipos × tile; precisa
-  `add_variant` se o shader for especializado — hoje não é),
-  `profile-ops.rb` (novo, profiling).
+- `quant-int-ref.cpp` (compilar com `g++ -O2 -I deps/llama.cpp/ggml/include
+  build/quant-int-ref.cpp -L build/llama-cpu/bin -lggml -lggml-base
+  -Wl,-rpath,$PWD/build/llama-cpu/bin -o build/quant-int-ref`) gera
+  `build/inkling2-ref/quant-int/q<type>.bin` (cols, rows, x F32, ref, peso
+  bruto, registros qx de 10 words); `test-quant-int.rb` valida `quantize_x` +
+  `quant_matvec_tiled` (batch 1 e 2) + `quant_matvec`.
+- `test-quant-batch.rb` (escalar, 16 tipos, refs em
+  `build/inkling2-ref/quant/q*.bin`), `test-quant.rb` (F32, 14 tipos + F16/BF16).
+- `bench-kernels.rb` (kernels isolados), `profile-ops.rb` (perfil por op).
+- `gen-cache-check{,2,3,4}.rb`, `gen-prefill-check{,2,3,4,5}.rb`,
+  `gen-prefill-cache-check.rb`, `gen-prefill-bench.rb` (`BATCH=N`),
+  `gen-prefill-decode-bench.rb`, `gen-arena-size.rb`, `gen.rb` (decode + toks),
+  `gen-dump-ops.rb`, `gen-prefill-dump.rb`.
 - `diagnostics/inkling2-logits` + `build/inkling2-ref/das-tokens.bin` e
-  `das-actual.bin` (decode bit-idêntico ao baseline validado):
+  `das-ref.bin`:
   ```sh
   M=~/iaModels/citron/Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf
   RUBYLIB=lib ruby -Ilib diagnostics/inkling2-logits "$M" build/inkling2-ref/das-tokens.bin > /tmp/a.bin 2>/dev/null
-  cmp /tmp/a.bin build/inkling2-ref/das-actual.bin && echo decode-ok
   ruby diagnostics/compare-logits 200058 build/inkling2-ref/das-ref.bin /tmp/a.bin
+  CITRON_SCALAR=1 RUBYLIB=lib ruby -Ilib diagnostics/inkling2-logits "$M" build/inkling2-ref/das-tokens.bin > /tmp/s.bin 2>/dev/null
+  ruby diagnostics/compare-logits 200058 /tmp/s.bin /tmp/a.bin    # int × escalar
   ```
+  Resultado atual: top-1 igual ao `reference-logits` nos 5 tokens; int × escalar
+  top-1 igual com relL2 0,4–3% (flips de MoE).
 - Geração ponta a ponta:
   ```sh
+  RUBYLIB=lib ruby build/gen.rb "$M"            # timings de prompt/decode (18 tokens)
   echo "The capital of France is" | RUBYLIB=lib ruby -Ilib bin/citri -e Inkling2 \
-    -m ~/iaModels/citron/Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf --context-size 256 \
-    --reasoning low --temperature 0 --max-output-tokens 16
+    -m "$M" --context-size 256 --reasoning low --temperature 0 --max-output-tokens 16
   ```
 - Servidor `/slots`: `--listen 127.0.0.1:PORT --slot-save-path build/slots`;
   `POST /slots/0?action=save|restore` com `{"filename":"s.bin"}` (arquivo
@@ -242,33 +250,30 @@ Scripts em `build/` (gitignored, recriáveis):
 
 ## 5. Próximos passos sugeridos (ordem)
 
-1. **Atacar `moe_gate_up_situ` no lote** (31,6%): é tipo escalar (não-qx).
-   Opções: (a) implementar decodificador inteiro/Q8 para os tipos IQ/Q_K
-   (porta de `ggml_vec_dot_iq*_q8_K`/tabelas) para virar o caminho rápido como
-   IQ4_NL; (b) WMMA/cooperative matrix por tipo (padrão Qwen4
-   `qwen4_*_wmma`/`tile_dot.glsl` + `add_variant` com `QTYPE`, mas SEM inlinar
-   duas vezes: manter uma chamada por bloco e medir antes/depois); (c) medir
-   antes/depois com `build/profile-ops.rb PROFILE=batch` (lembre do limite
-   4096 dispatches por contexto → use WIDTH=16 para perfilar lote).
-2. **`quant_matvec_tiled` (28,7% lote / 40,8% decode)**: mesmo caminho (int/Q8
-   ou WMMA) e/ou reduzir dispatches: no decode são 560 dispatches × 21 µs;
-   fundir matvecs que compartilham o mesmo x (q/k/v/rel/gate/sink em um só
-   kernel?) e/ou fusão `rmsnorm+quantize_x`.
-3. **Head `quant_matvec` 3,7 ms/token (12,7% decode)**: kernel full-row
-   (200 058 linhas, 1 thread/linha) → tiled/WMMA ou mais threads por linha.
-4. **`mix` (13,4% decode, 82 µs)**: reduções shared de 5 estados × n_embd;
-   otimizar (menos barreiras, cooperativo por estado) e/ou fundir com
-   `add_scaled`/norm do bloco.
-5. **Loop control F32 (16,4% lote)**: `f32matmul` 0,16 ms p/ 2304×64 está
-   lento; investigar (coalescing de x / ocupância) ou fundir
-   gain/forget/down.
-6. **Decode device links** (só 24 submissões → 5): reusar `wire_batch_links`
-   para `rows == 1` quando não houver `CITRI_INK_CAPTURE`; preservar
-   `@last_segments` (ler outputs dos grupos no staging após as chains, com
-   `alt_output` nos passes ímpares).
-7. **Perfil com prompt longo** (N=2048) para dimensionar atenção
-   (`attn_rows`/`attn_*` escalares) e então tiled/flash.
-8. Depois: F4 (KV Q8_0 + Hadamard → 1M), F5 (DSpark), F6 (visão), F7
+1. **Fusions para cortar dispatches** (decode: ~2500/token, ~5 µs de barreira
+   cada; lote 128: ~2200/passe):
+   - `rmsnorm` + `quantize_x` num só kernel (norma + registros Q8 na mesma
+     passada; a ativação normada só é usada pelo matvec e pelo `l2clip`/`conv`
+     em alguns pontos — ver `graph.rb` `rmsnorm`/`quantize_input`), elimina
+     ~200 dispatches/passe e uma releitura da linha;
+   - matvecs de atenção que compartilham o mesmo `qx` (q/k/v/rel/gate/sink):
+     um kernel com tabela de descritores no arena (ou `grid.y` = job) corta
+     6–7 dispatches por camada;
+   - `sigmoid_mul+quantize_x`, `router_topk+situ`.
+2. **WMMA/cooperative matrix** (gfx11/gfx12) para `quant_matvec_tiled` e os
+   MoE (reusar o padrão `qwen4_*_wmma`/`tile_dot.glsl`; medir cada tipo antes:
+   lição 17/18). Antes disso, o ganho mais barato é reduzir as instruções por
+   chunk nos decodificadores: Q2_0 com LUT (anexar 1 KB a
+   `build/iq-tables.bin` em `graph.rb`), IQ4_NL/IQ4_XS com LUT de byte→word.
+3. **MoE no lote**: investigar latência (1–2 chunks em voo por thread);
+   candidatos: 128 threads por workgroup, pré-carregar o próximo chunk
+   (software pipelining), ou agrupar 2 experts por tile quando `cnt` é 1.
+4. **Atenção longa**: perfil com prompt N=2048+ (`build/profile-ops.rb` com
+   `N=2048`); `attn_rows` é O(n_keys) por linha×head (3,4% num passe curto).
+5. **Decode device links** (24 submissões → 5): reusar `wire_batch_links` para
+   `rows == 1` quando `CITRI_INK_CAPTURE` não estiver setado; preservar
+   `@last_segments`.
+6. Depois: F4 (KV Q8_0 + Hadamard → 1M), F5 (DSpark), F6 (visão), F7
    (multi-slot/docs/gem/ops). Ops em `~/iaEngines/ops/citri-ops` só com
    autorização explícita (regra do AGENTS.md do usuário).
 
@@ -276,29 +281,52 @@ Scripts em `build/` (gitignored, recriáveis):
 
 - **Nunca escrever fora do repo sem autorização** (AGENTS.md global do
   usuário). `build/` é o lugar dos scripts/rascunhos.
-- C `src/compute.h` mudou (`CITRI_SUBTYPES` 64): qualquer rebuild precisa
-  recompilar os dois `.so`; Qwen4 tem limites próprios (13) em
-  `qwen4/rx7900xtx/compute.rb` (`Mode.exponent`), `qwen4.rb` (`largest = 1<<12`)
-  e `qwen4_prompt_graph.rb` (`1..12`).
-- **Timestamps** (`last_times`): cada schedule cronometrado reseta o pool e
-  numera do zero; `citri_last_times` lê `capacity` queries — passe exatamente
-  `op_names(mode).size` do schedule recém-executado. Limite de 4096 dispatches
-  cronometrados por contexto (MAX_TIMESTAMPS=8192): em lote grande os
-  schedules gravados depois dos 4096 não são cronometrados; perfilar lote com
-  WIDTH=16.
-- **`CITRI_INK_CAPTURE`**: desliga a reutilização de temporárias (marcas de
-  diagnóstico únicas) e a orquestração host de decode é necessária para as
-  capturas; não usar batch nesse modo.
+- **Arrays locais em shaders** (lição 18): qualquer `uint x[8]`/`float acc[16]`
+  indexado por variável (ou dentro de laço que o glslc não desenrola) vira
+  `Function` storage — 10× mais lento. Use escalares nomeados com `#define`
+  (`a##t`) para acumuladores por linha do tile e confira com
+  `spirv-dis ... | grep Function__arr`. Estruturas retornadas por `out`
+  (`struct Chunk { uint c0..c7; vec2 f; float m; }`) só ficam em registradores
+  se os campos forem escalares nomeados (não arrays).
+- **Macros de 16 cópias inlined** (scalar fallback) incham o SPIR-V (~1 MB) e
+  deixam a compilação do pipeline lenta; o fallback escalar deve ser um laço
+  por linha com uma única instância de `scalar_block_dot`.
+- **Normais de redução**: com 64 threads (2 waves) use
+  `subgroupClusteredAdd/Max/Min(x, 32)` + `shared` de 2–8 parciais e UMA
+  barreira; wave do cluster = `tid >> 5` (0,1). O Qwen4 usa o mesmo padrão
+  (`GL_KHR_shader_subgroup_clustered`).
+- **`CITRON_SCALAR=1`**: desliga o caminho inteiro (`fast_quant?` falso → qx=0)
+  e reproduz o baseline escalar (útil para A/B e validação).
+- **`qx` (ativação Q8)**: 10 words por 32 colunas `[d][8 words][bsum]`, `bsum`
+  = soma assinada dos 32 quants (termo de mínimo/delta em Q2_0, Q4_K, Q5_K,
+  IQ1_S); `quantize_x` escreve, `chunk_dot` lê. O `d` do `quantize_x` difere
+  1 ulp do C++ de referência (`amax/127`) — irrelevante.
+- **Tabelas de grid** (byte offsets em `quant_int.glsl`): iq2xxs @0 (256×8),
+  iq3s @2048 (**512×4**, não ×8!), iq3xxs @4096 (256×4), iq2s @5120 (1024×8),
+  iq2xs @13312 (512×8), iq1s @17408 (2048×8). `p.tables` é word offset no arena.
+- **`row_bytes` nem sempre é múltiplo de 4** (Q6_K 1890, IQ2_XXS 594, ...): use
+  `u32_at(byteoff)` (lê 2 words quando desalinhado) — `byte_at`/`u16_at` para o
+  resto.
+- **`p.batch`/`p.stride`**: no `quant_matvec_tiled` `p.batch` é o número de
+  linhas do schedule (tiles de 16 no shader); no MoE `p.stride` = `rows` do
+  schedule (1 no decode → grade linha × slot e `ids` no lugar de `order`).
+  `quant_matvec_tiled` agora serve também o head (rows 201k) quando `qx != 0`.
+- **Timestamps** (`last_times`): passe exatamente `op_names(mode).size`;
+  limite de 4096 dispatches cronometrados por contexto (MAX_TIMESTAMPS=8192).
+- **`CITRI_INK_CAPTURE`**: desliga a reutilização de temporárias e a
+  orquestração host de decode é necessária para as capturas; não usar batch.
 - **Paridade**: comparações lote×decode com MoE variam ~1e-2–4e-2 por flips de
-  top-8 (esperado; valide top-1/top-5 e use `qx` dos dois lados, ou
-  `fast_quant? = false` nos dois, para checar 1e-5).
+  top-8 (esperado; valide top-1/top-5 e use `CITRON_SCALAR=1` nos dois lados
+  para checar 1e-5).
 - **GPU hangs**: submissão longa pode estourar `queue_preemption_timeout_ms`
-  (9 s) e derrubar o contexto (`radv ... hard recovery`); ao investigar kernel
-  lento, use N pequeno e batch pequeno antes de rodar prompt grande. Vários
-  hangs seguidos deixam o driver lento por alguns segundos.
+  (9 s) e derrubar o contexto; ao investigar kernel lento, use N pequeno e
+  batch pequeno antes de rodar prompt grande.
 - **`Schedule#release`** com `peak`: o tamanho do arena é o pico, não o
-  `words` final (senão offsets fora do buffer → zeros/NaN).
+  `words` final.
 - **`prepare!`/`upload!`/`record!`** separados: links precisam dos
   `local_buffer` de todos os grupos antes de gravar schedules.
-- **Não** reintroduzir `block_dot_tile` com arrays locais nem especializar
-  `moe_gate_up_situ` sem medir (lição 17).
+- **`f32matmul`** só para linhas > 4096 (o tiled é ~7× mais rápido em 2304×64);
+  **`f32matvec_tiled`** tem grade `rows × ceil(batch/16)` (o `emit` em
+  `graph.rb` precisa multiplicar as linhas).
+- **C `src/compute.h`** (`CITRI_SUBTYPES` 64): qualquer rebuild recompila os
+  dois `.so`; Qwen4 tem limites próprios (13).
