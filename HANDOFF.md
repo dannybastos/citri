@@ -28,9 +28,13 @@ e como reproduzir tudo. **Depois de qualquer compactação: reler `HANDOFF.md`
      lugar de `order`, sem `moe_plan`) + redução por subgroup nos dois MoE.
   8. `d827af8` — **F3**: `router_topk` com `subgroupClusteredMax/Min`;
      `f32matvec_tiled` com grade `rows × ceil(batch/16)`.
-  9. *(este commit)* — **F3**: kernels MoE com workgroups de 1 wave (32
-     threads, sem shared nem `barrier()`; `bench-kernels.rb` ganhou
+  9. `30e6d08` — **F3**: kernels MoE com workgroups de 1 wave (32 threads, sem
+     shared nem `barrier()`; `bench-kernels.rb` ganhou
      `gemvtypes`/`moetypes`/`moesweep`).
+  10. `925227a` — docs: auditoria da F2.
+  11. *(este commit)* — **F3**: multi-matvec das projeções de atenção
+      (`quant_matvec_list.comp` + descritor estático no arena + `CITRON_NO_LIST`);
+      `build/test-list.rb` / `test-list-bf16.rb`.
 
 ## 2. Fases: o que está pronto e o que não está
 
@@ -92,6 +96,18 @@ Feito:
   (nenhum `barrier()`, nenhum shared); tokens/jobs do tile em registradores
   (`LOAD_TOK`/`LOAD_JOB`). Passe de 128 linhas: 407 → 377 ms
   (moe_gate_up_situ 134 → 108, moe_down 75 → 71).
+- **Multi-matvec das projeções de atenção** (`quant_matvec_list.comp`):
+  `ATTN_JOBS` em `graph.rb` funde as projeções que leem a mesma linha de
+  ativação (SWA: q/k/v/rel/gate/sink = 6 jobs; global: 4 + 2 + 2) num dispatch
+  com grade plana sobre a soma das linhas, descritor estático de 5 words por
+  job (`[weight, rows, row_start, qtype, row_bytes]`, alocado antes de
+  `@temp_base` e escrito em `load_weights`) e até 8 offsets de saída nos push
+  constants. `CITRON_NO_LIST=1` força os matvecs individuais (A/B). Medido:
+  decode 353 → 49 + 64 dispatches (6,2 → 4,5 ms/token), passe de 128 linhas
+  377 → 344 ms (quant_matvec 138 → 73 ms), prefill 421 tokens 1,59 s
+  (264 tok/s). Tentativa descartada: kernel `control` fundido em 1 WG por
+  linha (0,6 ms/controle: 1 WG lendo 1,2 MB de pesos F32 = sem paralelismo);
+  manter o controle em 2-3 dispatches com grade por linha de saída.
 - **Kernels pequenos**: `rmsnorm`, `mix`, `f32matvec_tiled` com 256 threads e
   `subgroupClusteredAdd` (1 barreira em vez de 6–7);
   `router_topk` com `subgroupClusteredMax`+`Min`;
@@ -146,18 +162,22 @@ RUBYLIB=lib ruby build/bench-kernels.rb [rmsnorm mix f32matmul f32matvec_tiled g
   somatório do perfil dá ~407 ms); use `gen-prefill-bench.rb` para o número
   final.
 
-### R9700, IQ3_S — perfil decode (1476 → ~2500 dispatches/token, 26,7 ms/run)
+### R9700, IQ3_S — perfil decode (~2260 dispatches/token, 26,0 ms/run)
 ```
-quant_matvec_tiled  23,0%  (353× 0,017 ms)
-rmsnorm             14,5%  (393× 0,010 ms)
-moe_down            10,1%  (48× 0,056 ms)   <- Q2_0/IQ4_NL por job (grade linha×slot)
-moe_gate_up_situ     9,6%  (48× 0,054 ms)   <- IQ1_S/IQ2/IQ3
-f32matvec_tiled      9,5%  (336× 0,008 ms)
-mix                  8,6%  (120× 0,019 ms)
-add_scaled 3,7% · quantize_x 3,3% (249×) · conv 3,1% · control_apply/l2clip/attn_* ~1%
-por grupo (ms/run): pre_a 2,38 pre_b 0,45 core_a1 4,99 core_a2 3,36 core_a3 1,79
-core_b1 5,09 core_b2 3,44 core_b3 1,79 suffix1..3 ~0,85 head 0,85
+rmsnorm              15,7%  (393× 0,010 ms)
+moe_down             11,4%  (48× 0,062 ms)   <- Q2_0/IQ4_NL por job (grade linha×slot)
+f32matvec_tiled      10,2%  (336× 0,008 ms)
+quant_matvec_list    10,1%  (64× 0,041 ms)   <- projeções de atenção fundidas
+moe_gate_up_situ      9,9%  (48× 0,054 ms)   <- IQ1_S/IQ2/IQ3
+mix                   9,4%  (120× 0,020 ms)
+quant_matvec_tiled    7,3%  (49× 0,039 ms)
+add_scaled 4,0% · conv 3,4% · quantize_x/l2clip/attn_*/control_apply ~1-3% cada
+por grupo (ms/run): pre_a 2,30 pre_b 0,55 core_a1 4,92 core_a2 3,27 core_a3 1,78
+core_b1 4,88 core_b2 3,30 core_b3 1,71 suffix1..3 ~0,78 head 0,93
 ```
+Descargas por token (`/tmp/hist3.rb`-like): rmsnorm 393, f32matvec_tiled 336,
+quantize_x ~249, conv 192, l2clip 144, mix 120, control_apply 96, add_scaled 88,
+quant_matvec_list 64, quant_matvec_tiled 49, MoE 48×3+48, attn_* 144.
 (baseline F2: 68,0 ms/run; quant_matvec_tiled 22,8, rmsnorm 10,5, router_topk 3,1,
 mix 8,2, f32matvec_tiled 5,5.)
 
@@ -173,14 +193,15 @@ router_topk 3,2% · mix 2,2% · attn_rows 2,2% · kv_store 1,9% · conv 1,7% · 
 (baseline F2: 417,6 ms/run; moe_gate_up_situ 132, quant_matvec_tiled 120,
 moe_down 34, f32matvec_tiled 37,6, f32matmul 31, rmsnorm 34,7.)
 
-### R9700, IQ3_S — perfil lote WIDTH=128 (377 ms por passe de 128 linhas)
+### R9700, IQ3_S — perfil lote WIDTH=128 (344 ms por passe de 128 linhas)
 ```
-quant_matvec_tiled 32,2% (352× 0,345 ms)
-moe_gate_up_situ  28,7%  (48× 2,26 ms)
-moe_down          18,8%  (48× 1,48 ms)
-f32matvec_tiled    6,5%  (336× 0,073 ms)
-attn_rows          4,7%  (48× 0,37 ms)
-conv 2,0% · quantize_x 1,9% (248× 0,029 ms)
+moe_gate_up_situ  32,1%  (48× 2,30 ms)
+moe_down          21,2%  (48× 1,52 ms)
+quant_matvec_list 16,1%  (64× 0,869 ms)
+f32matvec_tiled    7,1%  (336× 0,073 ms)
+attn_rows          6,4%  (48× 0,46 ms)
+quant_matvec_tiled 4,9%  (48× 0,35 ms)
+moe_plan           3,8%  (48× 0,27 ms)
 ```
 (baseline F2 neste modo: 506 ms.)
 

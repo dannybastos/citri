@@ -13,7 +13,7 @@ class Citri::Engine::Inkling2::RX7900XTX
     SHADERS = %w[
       rmsnorm f32matvec quant_matvec l2clip conv mix control_apply router_topk situ
       kv_store attn_scores attn_softmax attn_values sigmoid_mul add_scaled softcap fill_zero quantize_x quant_matvec_tiled f32matvec_tiled
-      attn_rows f32matmul moe_plan moe_gate_up_situ moe_down moe_combine
+      attn_rows f32matmul moe_plan moe_gate_up_situ moe_down moe_combine quant_matvec_list
     ].freeze
     QTYPE_IDS = {
       'Q8_0' => 8, 'IQ4_NL' => 20, 'Q2_0' => 42, 'Q4_K' => 12, 'Q5_K' => 13, 'Q6_K' => 14,
@@ -120,6 +120,7 @@ class Citri::Engine::Inkling2::RX7900XTX
         @keep_temporaries = !ENV['CITRI_INK_CAPTURE'].to_s.empty?
         @input_names = ((inputs || ([:hidden] + @initial_blocks + (@pass_slots.size > 1 ? %i[bank passout] : []))).flatten + %i[pos tau]).uniq
         allocate_weights
+        allocate_fusion_desc
         allocate_state
         allocate_io
         @temp_base = @words
@@ -322,6 +323,41 @@ class Citri::Engine::Inkling2::RX7900XTX
           }
           @tensors[name] = info
         end
+      end
+
+      # Attention projections that share one activation row, per layer kind:
+      # [input index, [[key, tensor suffix], ...]]. SWA layers reuse the attn
+      # norm for every projection; global layers have separate q/k/v norms.
+      ATTN_JOBS = {
+        swa: [[0, [%w[q attn_q.weight], %w[k attn_k.weight], %w[v attn_v.weight],
+                   %w[rel attn_rel.weight], %w[gate attn_gate.weight], %w[sink attn_sink_proj.weight]]]],
+        global: [[0, [%w[q attn_q.weight], %w[rel attn_rel.weight], %w[gate attn_gate.weight],
+                      %w[sink attn_sink_proj.weight]]],
+                 [1, [%w[k attn_k.weight], %w[dyn_k attn_k_conv_proj.weight]]],
+                 [2, [%w[v attn_v.weight], %w[dyn_v attn_v_conv_proj.weight]]]]
+      }.freeze
+
+      # Static descriptor table for the fused projections (quant_matvec_list):
+      # five words per job ([weight, rows, row_start, qtype, row_bytes]);
+      # @fusion[(phys, input_idx)] = [first entry, job count, total rows].
+      def allocate_fusion_desc
+        words = []
+        @fusion = {}
+        @layers.each do |phys|
+          groups = ATTN_JOBS[@model.swa_physical?(phys) ? :swa : :global]
+          groups.each do |input_idx, list|
+            base = words.size / 5
+            total = 0
+            list.each do |_key, name|
+              info = layer_tensor(phys, name)
+              words.concat([info[:offset], info[:rows], total, QTYPE_IDS.fetch(info[:type]), info[:row_bytes]])
+              total += info[:rows]
+            end
+            @fusion[[phys, input_idx]] = [base, list.size, total]
+          end
+        end
+        @desc = words.pack('L*')
+        @desc_offset = alloc_words(words.size)
       end
 
       def allocate_state
@@ -582,6 +618,37 @@ class Citri::Engine::Inkling2::RX7900XTX
         s.emit('moe_combine', [scratch[:down], weights, moe, EMBED, N_USED, rows * EMBED], (rows * EMBED + 63) / 64)
       end
 
+      # Emits the attention input projections as fused quant_matvec_list
+      # dispatches, one per group of tensors that read the same activation row.
+      def attn_projections(s, phys, swa, inputs)
+        return attn_projections_single(s, phys, swa, inputs) unless ENV['CITRON_NO_LIST'].to_s.empty?
+        out = {}
+        ATTN_JOBS[swa ? :swa : :global].each do |input_idx, list|
+          base, count, total = @fusion.fetch([phys, input_idx])
+          rows = s.rows
+          infos = list.map { |key, name| [key, layer_tensor(phys, name)] }
+          outs = infos.map { |key, info| [key, s.alloc(rows * info[:rows])] }
+          qx = infos.any? { |_, info| fast_quant?(info) } ? quantize_input(s, inputs[input_idx], EMBED) : 0
+          params = [inputs[input_idx], qx, @tables_offset, @desc_offset, base, count, EMBED, rows] +
+                   outs.map { |_, o| o }
+          s.emit('quant_matvec_list', params, total)
+          out.merge!(outs.to_h)
+        end
+        out
+      end
+
+      # Fallback: one matvec dispatch per attention projection (A/B validation
+      # with CITRON_NO_LIST=1).
+      def attn_projections_single(s, phys, swa, inputs)
+        out = {}
+        ATTN_JOBS[swa ? :swa : :global].each do |input_idx, list|
+          list.each do |key, name|
+            out[key] = matvec(s, layer_tensor(phys, name), inputs[input_idx])
+          end
+        end
+        out
+      end
+
       def build_layer(s, phys, slot, cur, blocks, loop_ctx, last, moe_scratch)
         rows = s.rows
         mark = s.words
@@ -621,14 +688,15 @@ class Citri::Engine::Inkling2::RX7900XTX
             rmsnorm(s, att_in[2], n: EMBED, rows: rows, weight: layer_tensor(phys, 'attn_v_inp_norm.weight')[:offset])
           ]
         end
-        qraw = matvec(s, layer_tensor(phys, 'attn_q.weight'), inputs[0])
-        kraw = matvec(s, layer_tensor(phys, 'attn_k.weight'), inputs[1])
-        vraw = matvec(s, layer_tensor(phys, 'attn_v.weight'), inputs[2])
-        rraw = matvec(s, layer_tensor(phys, 'attn_rel.weight'), inputs[0])
-        gate_proj = matvec(s, layer_tensor(phys, 'attn_gate.weight'), inputs[0])
-        sinks = matvec(s, layer_tensor(phys, 'attn_sink_proj.weight'), inputs[0])
-        dyn_k = swa ? 0 : matvec(s, layer_tensor(phys, 'attn_k_conv_proj.weight'), inputs[1])
-        dyn_v = swa ? 0 : matvec(s, layer_tensor(phys, 'attn_v_conv_proj.weight'), inputs[2])
+        proj = attn_projections(s, phys, swa, inputs)
+        qraw = proj.fetch('q')
+        kraw = proj.fetch('k')
+        vraw = proj.fetch('v')
+        rraw = proj.fetch('rel')
+        gate_proj = proj.fetch('gate')
+        sinks = proj.fetch('sink')
+        dyn_k = proj.fetch('dyn_k', 0)
+        dyn_v = proj.fetch('dyn_v', 0)
         inv = swa ? INV5 : INV9
         kconv = conv(s, kraw, layer_tensor(phys, 'attn_k_conv.weight'), slot, ch_offset: 0, channels: N_KV,
                      dyn: dyn_k, n_heads: swa ? 0 : N_HEAD_KV, inv: inv)
@@ -746,6 +814,7 @@ class Citri::Engine::Inkling2::RX7900XTX
       def load_weights
         buffer = Compute.mapped(@ctx)
         buffer[@tables_offset * 4, @tables.bytesize] = @tables
+        buffer[@desc_offset * 4, @desc.bytesize] = @desc if @desc.bytesize.positive?
         File.open(@model.path, 'rb') do |io|
           @tensors.each_value do |info|
             Weights.copy(io, info[:tensor], buffer, info[:offset] * 4, info[:bytes])

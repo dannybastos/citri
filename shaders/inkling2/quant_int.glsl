@@ -32,6 +32,12 @@ uint negate_bytes(uint v, uint signs) {
     return (v ^ (sign * 255u)) + sign;
 }
 
+// Weight types with an integer-dot chunk decoder (see load_chunk).
+bool int_qtype(uint q) {
+    return q == 8u || q == 20u || q == 42u || q == 12u || q == 13u || q == 14u || q == 23u ||
+           q == 16u || q == 17u || q == 22u || q == 18u || q == 21u || q == 19u;
+}
+
 // Chunks per weight block: 1 (block 32), 2 (block 64) or 8 (block 256).
 uint chunk_shift(uint qtype) {
     return (qtype == 8u || qtype == 20u) ? 0u : (qtype == 42u ? 1u : 3u);

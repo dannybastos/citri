@@ -601,20 +601,21 @@ echo "The capital of France is" | ruby -Ilib bin/citri -e Inkling2 \
   repetições, wall/N).
 - **Desempenho F3 (R9700, IQ3_S; baseline de F2 entre parênteses)**:
   - prefill 421 tokens (`build/gen-prefill-bench.rb`, top=1377 nos dois):
-    `batch=128` 9,35 s (50 tok/s) → **1,63 s (258 tok/s)**; `batch=16`
-    9,8 s → 2,74 s (154 tok/s);
+    `batch=128` 9,35 s (50 tok/s) → **1,59 s (264 tok/s)**; `batch=16`
+    9,8 s → 2,61 s (161 tok/s);
   - decode (`build/gen.rb`, 18 tokens, temp 0): 64,6 ms/token (15,5 tok/s) →
-    **38,3 ms/token (26,1 tok/s)**; com `CITRON_SCALAR=1` (rollback) 53,5
+    **37,7 ms/token (26,5 tok/s)**; com `CITRON_SCALAR=1` (rollback) 53,5
     ms/token;
   - perfil lote/WIDTH=16: 417,6 → **96,4 ms/run** (moe_gate_up_situ 132 → 27,
     quant_matvec_tiled 120 → 19,5, moe_down 34 → 17,4, f32matvec_tiled 37,6 →
     9,6, rmsnorm 34,7 → 8,7);
-  - perfil lote/WIDTH=128: 506 → 377 ms por passe de 128 linhas
-    (quant_matvec_tiled 121, moe_gate_up_situ 108, moe_down 71,
-    f32matvec_tiled 24, attn_rows 18, conv 7,7, quantize_x 7,2);
-  - perfil decode: 68,0 → **26,7 ms/run** (quant_matvec_tiled 22,8 → 6,1,
-    rmsnorm 10,5 → 3,9, router_topk 3,1 → ~0,4, f32matvec_tiled → 2,5,
-    moe_gate_up_situ 2,6, moe_down 2,7, mix 2,3);
+  - perfil lote/WIDTH=128: 506 → 344 ms por passe de 128 linhas
+    (moe_gate_up_situ 110, moe_down 73, quant_matvec_list 56 +
+    quant_matvec_tiled 17 (eram 138 juntos), f32matvec_tiled 25, attn_rows 22,
+    moe_plan 13);
+  - perfil decode: 68,0 → **26,0 ms/run** (rmsnorm 10,5 → 4,1,
+    quant_matvec_list+quant_matvec_tiled 22,8 → 4,5, moe_down 3,0,
+    moe_gate_up_situ 2,6, f32matvec_tiled 2,7, mix 2,5, router_topk 3,1 → 0,4);
   - paridade: top-1/top-5 do prefill × decode iguais em 5 prompts
     (`build/gen-prefill-check5.rb`), logits top-1 iguais ao
     `reference-logits` e ao caminho escalar (relL2 0,4–3% por flips de MoE);
@@ -978,9 +979,10 @@ Implementado e validado no R9700 (detalhes em §6 e números em §8).
 Baseline (F2): decode 64,6 ms/token (15,5 tok/s), prefill 421 tokens 9,35 s
 (50 tok/s), lote/WIDTH=16 417,6 ms, ~2200 dispatches/passe de 128 linhas e
 ~2500/token, 12 dos 14 tipos GGUF em caminho escalar F32.
-Estado atual (ver §8): decode 38,3 ms/token (26,1 tok/s), prefill 258 tok/s,
-lote/WIDTH=16 96,4 ms, lote/WIDTH=128 377 ms, 13 tipos em caminho inteiro/dp4a
-(`quant_int.glsl`), `CITRON_SCALAR=1` volta ao caminho escalar.
+Estado atual (ver §8): decode 37,7 ms/token (26,5 tok/s), prefill 264 tok/s,
+lote/WIDTH=16 ~96 ms, lote/WIDTH=128 344 ms, 13 tipos em caminho inteiro/dp4a
+(`quant_int.glsl`), projeções de atenção fundidas (`quant_matvec_list`),
+`CITRON_SCALAR=1`/`CITRON_NO_LIST=1` para A/B.
 
 - [x] **Perfilar por kernel antes de otimizar**: timestamps por dispatch
       (`Compute.begin_prompt`, `Group#op_names`/`#last_times`,
@@ -1014,14 +1016,25 @@ lote/WIDTH=16 96,4 ms, lote/WIDTH=128 377 ms, 13 tipos em caminho inteiro/dp4a
       as tabelas de grid (iq1s 16 KB) sofrem thrash de L1 no streaming de
       pesos; candidatos: ler o par de words do grid como 64 bits, reduzir
       `ksigns`/`negate_bytes`, ou manter a tabela em shared.
-- [ ] fusions para cortar dispatches (`rmsnorm+quantize_x`, `sigmoid_mul+
-      quantize_x`, matvecs de atenção que compartilham o mesmo x: q/k/v/
-      gate/rel/sink, `router_topk+situ`, ...). Concretamente em `build_layer`:
-      `attn_q`, `attn_rel`, `attn_gate` e `attn_sink_proj` usam `inputs[0]`
-      (mesmo `qx`); `attn_k` + `attn_k_conv_proj` usam `inputs[1]`; `attn_v` +
-      `attn_v_conv_proj` usam `inputs[2]` — uma tabela de descritores no arena
-      (peso, rows, cols, qtype, row_bytes, out) num só dispatch corta 7 → 3
-      matvecs por execução de camada (~144 dispatches/token).
+- [x] **multi-matvec das projeções de atenção** (`quant_matvec_list.comp`,
+      `320b4e9`→ este commit): `attn_q/attn_rel/attn_gate/attn_sink_proj`
+      (SWA: + `attn_k/attn_v`, todos com o mesmo `query`/`x`) vão num só
+      dispatch; grade plana sobre a soma das linhas dos jobs, descritor
+      estático de 5 words por job no arena (`[weight, rows, row_start, qtype,
+      row_bytes]`, escrito em `load_weights`) e offsets de saída em push
+      constants (até 8 jobs). Jobs quantizados usam `quant_int.glsl`; F16/BF16
+      (rel/sink e k/v_conv_proj) e `qx == 0` usam a via escalar no mesmo
+      kernel. `CITRON_NO_LIST=1` volta aos matvecs individuais (A/B).
+      Decode: `quant_matvec_tiled` 353 → 49 + `quant_matvec_list` 64
+      dispatches (6,2 → 4,5 ms/token); passe de 128 linhas: 121 → 16,8 + 55,6
+      ms; prefill 421 tokens 1,63 → 1,59 s (264 tok/s); logits bit-idênticos ao
+      caminho não fundido (`build/test-list.rb` valida o kernel).
+- [ ] fusions restantes: `rmsnorm+quantize_x` (remove ~200 dispatches/token),
+      `sigmoid_mul+quantize_x`, `router_topk+situ`, e um kernel fundido para o
+      `control` de loop (2 rmsnorm + 3 matvecs F32 + apply = 576
+      dispatches/token; a tentativa de 1 WG por linha sobre 1,2 MB de pesos
+      regrediu para 0,6 ms/controle — precisa de grade por linha de saída em
+      2-3 dispatches, não 1).
 - [ ] atenção tiled/flash-like para contexto longo (hoje `attn_rows` é O(n_keys)
       por linha×head; `build/profile-ops.rb` com prompt N=2048+ para medir).
 - [ ] reduzir as cópias host↔device por token (`bank`/`passout`/`hidden`) e

@@ -1,0 +1,103 @@
+#version 460
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_clustered : require
+// Fused matvec list: one workgroup per output row, flat over the sum of the
+// jobs' rows, so matrices with few rows run together with the big ones instead
+// of as their own underfilled dispatches. All jobs share the activation row
+// (F32 x and, for the quantized jobs, its Q8 records in qx); the static job
+// metadata lives in the arena ([weight, rows, row_start, qtype, row_bytes] per
+// entry) and the output offsets come in the push constants (up to 8 jobs).
+// quantized jobs use the integer chunk path (quant_int.glsl), F16/BF16/others
+// and qx == 0 fall back to the scalar F32 path.
+layout(local_size_x=64) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform P {
+    uint x, qx, tables, desc, job_base, n_jobs, cols, batch;
+    uint out0, out1, out2, out3, out4, out5, out6, out7;
+} p;
+#include "common.glsl"
+#include "quant_blocks.glsl"
+#include "quant_int.glsl"
+// Named scalars instead of an acc array (INKLING2.md lesson 17/18).
+// Rows past nb clamp to the last row of the tile and are never written, so
+// the hot loop has no per-row conditionals.
+#define LIST_TILE_ACC(t) a##t += chunk_dot(ch, p.qx + (min(base + (t), p.batch - 1u) * chunks + c) * 10u);
+#define LIST_TILE_WAVE(t) red[(t) * 2u + wave] = subgroupClusteredAdd(a##t, 32);
+shared float red[32];
+void main() {
+    uint gid = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 31u, wave = tid >> 5;
+    uint j = 0u;
+    for (uint i = 1u; i < p.n_jobs; ++i) {
+        if (gid >= w[p.desc + (p.job_base + i) * 5u + 2u]) j = i;
+    }
+    uint e = p.desc + (p.job_base + j) * 5u;
+    uint row = gid - w[e + 2u];
+    uint jrows = w[e + 1u];
+    uint qtype = w[e + 3u];
+    uint row_bytes = w[e + 4u];
+    uint outv = j == 0u ? p.out0 : j == 1u ? p.out1 : j == 2u ? p.out2 : j == 3u ? p.out3
+              : j == 4u ? p.out4 : j == 5u ? p.out5 : j == 6u ? p.out6 : p.out7;
+    uint row_start = w[e] * 4u + row * row_bytes;
+    uint elems = quant_block_elems(qtype);
+    uint block_bytes = quant_block_bytes(qtype);
+    uint blocks = p.cols / elems;
+    if (p.qx != 0u && int_qtype(qtype)) {
+        uint chunks = p.cols >> 5;
+        if (p.batch == 1u) {
+            float partial = 0.0;
+            for (uint c = tid; c < chunks; c += 64u) {
+                Chunk ch;
+                load_chunk(qtype, row_start, c, ch);
+                partial += chunk_dot(ch, p.qx + c * 10u);
+            }
+            float wsum = subgroupClusteredAdd(partial, 32);
+            if (lane == 0u) red[wave] = wsum;
+            barrier();
+            if (tid == 0u) w[outv + row] = floatBitsToUint(red[0] + red[1]);
+            return;
+        }
+        for (uint base = 0u; base < p.batch; base += 16u) {
+            uint nb = min(16u, p.batch - base);
+            float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0, a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
+            float a8 = 0.0, a9 = 0.0, a10 = 0.0, a11 = 0.0, a12 = 0.0, a13 = 0.0, a14 = 0.0, a15 = 0.0;
+            for (uint c = tid; c < chunks; c += 64u) {
+                Chunk ch;
+                load_chunk(qtype, row_start, c, ch);
+                LIST_TILE_ACC(0) LIST_TILE_ACC(1) LIST_TILE_ACC(2) LIST_TILE_ACC(3)
+                LIST_TILE_ACC(4) LIST_TILE_ACC(5) LIST_TILE_ACC(6) LIST_TILE_ACC(7)
+                LIST_TILE_ACC(8) LIST_TILE_ACC(9) LIST_TILE_ACC(10) LIST_TILE_ACC(11)
+                LIST_TILE_ACC(12) LIST_TILE_ACC(13) LIST_TILE_ACC(14) LIST_TILE_ACC(15)
+            }
+            LIST_TILE_WAVE(0) LIST_TILE_WAVE(1) LIST_TILE_WAVE(2) LIST_TILE_WAVE(3)
+            LIST_TILE_WAVE(4) LIST_TILE_WAVE(5) LIST_TILE_WAVE(6) LIST_TILE_WAVE(7)
+            LIST_TILE_WAVE(8) LIST_TILE_WAVE(9) LIST_TILE_WAVE(10) LIST_TILE_WAVE(11)
+            LIST_TILE_WAVE(12) LIST_TILE_WAVE(13) LIST_TILE_WAVE(14) LIST_TILE_WAVE(15)
+            barrier();
+            if (tid == 0u) {
+                for (uint t = 0u; t < nb; ++t)
+                    w[outv + (base + t) * jrows + row] = floatBitsToUint(red[t * 2u] + red[t * 2u + 1u]);
+            }
+            barrier();
+        }
+        return;
+    }
+    for (uint base = 0u; base < p.batch; base += 16u) {
+        uint nb = min(16u, p.batch - base);
+        for (uint t = 0u; t < nb; ++t) {
+            float partial = 0.0;
+            for (uint b = tid; b < blocks; b += 64u)
+                partial += scalar_block_dot(qtype, row_start + b * block_bytes, b, p.x + (base + t) * p.cols + b * elems);
+            float wsum = subgroupClusteredAdd(partial, 32);
+            if (lane == 0u) red[t * 2u + wave] = wsum;
+        }
+        barrier();
+        if (tid == 0u) {
+            for (uint t = 0u; t < nb; ++t)
+                w[outv + (base + t) * jrows + row] = floatBitsToUint(red[t * 2u] + red[t * 2u + 1u]);
+        }
+        barrier();
+    }
+}
