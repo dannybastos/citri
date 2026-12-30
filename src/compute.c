@@ -312,6 +312,28 @@ static VkResult select_gpu(VkInstance instance, int index, VkPhysicalDevice *gpu
     return VK_ERROR_INITIALIZATION_FAILED;
 }
 
+/* Choose the queue family for the engine's submissions. A compute-only family
+ * (no GRAPHICS_BIT) maps to RADV's dedicated compute rings rather than the
+ * graphics ring the desktop compositor renders on, so inference no longer
+ * competes with the desktop for the same queue and the screen stays smooth.
+ * Keep sparse binding when the device needs it for the K/V regions; fall back
+ * to any compute family only when no dedicated compute family exists. */
+static uint32_t select_queue_family(const VkQueueFamilyProperties *families, uint32_t n, int want_sparse) {
+    for (uint32_t pass = 0; pass < 4; ++pass) {
+        for (uint32_t i = 0; i < n; ++i) {
+            VkQueueFlags flags = families[i].queueFlags;
+            if (!(flags & VK_QUEUE_COMPUTE_BIT)) continue;
+            int graphics = (flags & VK_QUEUE_GRAPHICS_BIT) != 0;
+            int sparse = (flags & VK_QUEUE_SPARSE_BINDING_BIT) != 0;
+            if (pass == 0 && (graphics || (want_sparse && !sparse))) continue;
+            if (pass == 1 && (!want_sparse || !sparse || !graphics)) continue;
+            if (pass == 2 && graphics) continue;
+            return i;
+        }
+    }
+    return n;
+}
+
 /* Total VRAM in the device-local heaps, the same convention as the usable
  * figure quoted in benchmark.md (15.98 GiB on a 16 GiB card). */
 static uint64_t device_local_vram(VkPhysicalDevice gpu) {
@@ -424,18 +446,6 @@ int citri_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t len
         uint32_t n = 0;
         memcpy(c->name, props.deviceName, sizeof(c->name));
         if (bytes > props.limits.maxStorageBufferRange) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
-        vkGetPhysicalDeviceQueueFamilyProperties(gpu, &n, NULL);
-        VkQueueFamilyProperties *families = calloc(n, sizeof(*families));
-        if (!families) { rc = VK_ERROR_OUT_OF_HOST_MEMORY; goto fail; }
-        vkGetPhysicalDeviceQueueFamilyProperties(gpu, &n, families);
-        while (family < n && !(families[family].queueFlags & VK_QUEUE_COMPUTE_BIT)) ++family;
-        timestamps = family < n && families[family].timestampValidBits == 64;
-        int sparse_queue = family < n && (families[family].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT);
-        free(families);
-        if (family == n) { rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
-        float priority = 1;
-        VkDeviceQueueCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-            .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &priority};
         VkPhysicalDeviceVulkan13Features v13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
         VkPhysicalDeviceFeatures2 features = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &v13};
         vkGetPhysicalDeviceFeatures2(gpu, &features);
@@ -467,8 +477,21 @@ int citri_create(Compute **out, uint32_t bytes, const uint32_t *code, size_t len
         v13.pNext = &v11;
         const char *extensions[] = {VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME};
         // Shared regions bind arena tails sparsely, aliasing another arena.
-        c->sparse = sparse_queue && features.features.sparseBinding && features.features.sparseResidencyBuffer &&
-                    features.features.sparseResidencyAliased;
+        int sparse_features = features.features.sparseBinding && features.features.sparseResidencyBuffer &&
+                              features.features.sparseResidencyAliased;
+        vkGetPhysicalDeviceQueueFamilyProperties(gpu, &n, NULL);
+        VkQueueFamilyProperties *families = calloc(n ? n : 1, sizeof(*families));
+        if (!families) { rc = VK_ERROR_OUT_OF_HOST_MEMORY; goto fail; }
+        vkGetPhysicalDeviceQueueFamilyProperties(gpu, &n, families);
+        family = select_queue_family(families, n, sparse_features);
+        if (family == n) { free(families); rc = VK_ERROR_FEATURE_NOT_PRESENT; goto fail; }
+        timestamps = families[family].timestampValidBits == 64;
+        int sparse_queue = (families[family].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT) != 0;
+        free(families);
+        c->sparse = sparse_queue && sparse_features;
+        float priority = 1;
+        VkDeviceQueueCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &priority};
         VkPhysicalDeviceFeatures2 enabled = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &v13};
         enabled.features.sparseBinding = enabled.features.sparseResidencyBuffer =
             enabled.features.sparseResidencyAliased = c->sparse ? VK_TRUE : VK_FALSE;
