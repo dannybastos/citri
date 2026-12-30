@@ -935,7 +935,9 @@ Implementado e validado no R9700 (detalhes em §6 e números em §8).
 
 - [x] kernels de matvec em lote: `quant_matvec_tiled`/`f32matvec_tiled` com
       `batch` (tile de 16 linhas, layout `[rows × dim]`, `qx` por linha),
-      `f32matmul` para F32 com > 512 linhas
+      `f32matmul` para F32 com > 512 linhas (F3: o limiar subiu para 4096 —
+      o tiled é ~7× mais rápido em 2304×64; `f32matmul` só serve linhas
+      gigantes)
 - [x] `rmsnorm` (`out_stride`), `l2clip` (`wrows` + `tau` por linha), `conv`
       (`rows`), `sigmoid_mul`/`softcap`/`control_apply`/`add_scaled`
       (elementwise com `n = rows × dim`), `mix` (linhas), `router_topk` (1 WG
@@ -958,12 +960,18 @@ Implementado e validado no R9700 (detalhes em §6 e números em §8).
       `PromptCache`/engine
 - [x] paridade de logits: `qx` dos dois lados = ruído (3e-5); top-1/top-5
       iguais em 5 prompts (diferença ~2–4e-2 só por flips de roteamento do
-      MoE); decode continua bit-idêntico ao `reference-logits`
+      MoE); decode com top-1 idêntico ao `reference-logits` (relL2 1–3%).
+      *Nota pós-F3*: a identidade bit-a-bit do decode com o baseline
+      `das-actual.bin` deixou de valer depois das mudanças de ordem de soma do
+      F3 (subgroup reduce em rmsnorm/mix/f32matvec e caminho inteiro): hoje o
+      caminho inteiro dá relL2 0,5–2,6% e o escalar (`CITRON_SCALAR=1`)
+      0,2–1,6% contra `das-actual.bin`, com os mesmos top-1/top-20.
 - [x] benchmark (421 tokens, IQ3_S): decode 22,9 tok/s × lote 50 tok/s
       (~2,2×); arena +666 MiB em batch 128
-- [ ] (F3) o ganho de 10–50× depende de compartilhar a dequantização do bloco
-      de peso entre as linhas do tile (hoje `scalar_block_dot` decodifica por
-      linha) / caminho inteiro para os 12 tipos não-Q8_0/IQ4_NL
+- [x] (F3, feito em `320b4e9`) compartilhar a decodificação do bloco de peso
+      entre as linhas do tile e caminho inteiro para os 12 tipos que eram
+      escalares (`quant_int.glsl` + chunks de 32 colunas).
+- [ ] (F3) o restante do ganho de 10–50× é WMMA/cooperative matrix (ver §13 F3)
 
 ### F3 — Otimização de kernels (decode + prefill) — em andamento
 
