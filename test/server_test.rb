@@ -2,7 +2,7 @@ require 'minitest/autorun'
 require 'minitest/mock'
 require 'stringio'
 require 'rack/mock_request'
-require_relative '../lib/citri/engine/qwen4/rx7900xtx'
+require_relative '../lib/citri/engine/qwen4/engine'
 
 class ServerTest < Minitest::Test
   # Calls the engine as a Rack application; a streamed body writes to a StringIO.

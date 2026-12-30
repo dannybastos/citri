@@ -1,6 +1,6 @@
 require 'minitest/autorun'
 require 'tempfile'
-require_relative '../lib/citri/engine/qwen4/rx7900xtx'
+require_relative '../lib/citri/engine/qwen4/engine'
 
 class NativeTest < Minitest::Test
   def test_native_conversion_respects_ruby_string_ownership

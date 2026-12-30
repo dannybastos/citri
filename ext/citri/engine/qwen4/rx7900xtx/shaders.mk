@@ -11,7 +11,7 @@ all: build/iq-tables.bin build/langfix.bin
 build/langfix.bin: deps/qwen4-langfix/langfix_v4.pt ext/citri/engine/qwen4/rx7900xtx/langfix.rb | build
 	ruby ext/citri/engine/qwen4/rx7900xtx/langfix.rb $< $@
 
-build/iq-tables: ext/citri/engine/qwen4/rx7900xtx/iq-tables.c $(LLAMA_SRC)/ggml/src/ggml-common.h | build
+build/iq-tables: ext/citri/common/iq-tables.c $(LLAMA_SRC)/ggml/src/ggml-common.h | build
 	$(CC) $(CFLAGS) -I$(LLAMA_SRC)/ggml/src $< -o $@
 
 build/iq-tables.bin: build/iq-tables

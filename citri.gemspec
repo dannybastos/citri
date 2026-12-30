@@ -8,7 +8,9 @@ Gem::Specification.new do |s|
   s.license = 'MIT'
   s.required_ruby_version = '>= 3.2'
   # The llama.cpp chat UI as rake chat_ui builds it, without llama.cpp itself.
-  s.files = Dir['lib/**/*.rb', 'bin/citri', 'LICENSE', 'README.md', 'build/citri-ui/LICENSE', 'build/citri-ui/dist/**/*']
+  # Engines live in lib/citri/engine/<model>/ and ship in their own gems.
+  s.files = Dir['lib/**/*.rb'].reject { |f| f.start_with?('lib/citri/engine/') } +
+           Dir['bin/citri', 'LICENSE', 'README.md', 'build/citri-ui/LICENSE', 'build/citri-ui/dist/**/*']
   s.bindir = 'bin'
   s.executables = ['citri']
   s.homepage = 'https://github.com/kazuho/citri'

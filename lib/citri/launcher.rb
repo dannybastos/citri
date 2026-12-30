@@ -13,7 +13,7 @@ module Citri
              citri -e ENGINE --help
 
       Launcher options:
-          -e, --engine NAME        Engine to load, such as Qwen4/RX7900XTX
+          -e, --engine NAME        Engine to load, such as Qwen4 or Inkling2
           -I DIR                   Add DIR to the load path (repeatable), e.g. an engine's lib
               --slot-save-path DIR Save and restore sessions in DIR (POST /slots/0?action=save|restore)
               --listen [ENDPOINT]  Serve HTTP on PORT or HOST:PORT (default 127.0.0.1:8080)
@@ -28,8 +28,22 @@ module Citri
 
     def load_engine(name)
       raise ArgumentError, "invalid engine name: #{name}" unless NAME.match?(name)
-      require "citri/engine/#{name.downcase}"
-      Engine.const_get(name.gsub('/', '::'), false)
+      segments = name.split('/')
+      model = segments.first
+      entry = "citri/engine/#{model.downcase}/engine"
+      begin
+        require entry
+      rescue LoadError => e
+        raise unless e.path == entry
+        # Engines distributed in the older <model>/<hardware>.rb layout.
+        require "citri/engine/#{name.downcase}"
+        return Engine.const_get(name.gsub('/', '::'), false)
+      end
+      engine = Engine.const_get(model, false)
+      return engine if segments.size == 1
+      # The older NAME/HARDWARE form naming the implementation class under the model.
+      raise ArgumentError, "unknown engine: #{name}" unless engine.const_defined?(segments[1], false)
+      engine.const_get(segments[1], false)
     end
 
     # Returns [launcher options, engine keyword arguments].

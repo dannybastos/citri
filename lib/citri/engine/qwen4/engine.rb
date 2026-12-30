@@ -222,3 +222,10 @@ class Citri::Engine::Qwen4::RX7900XTX
     @images.with(prepared.images, &generation)
   end
 end
+
+module Citri::Engine::Qwen4
+  # Entry point for `citri -e Qwen4`. The RDNA3/RDNA4 implementation lives in
+  # RX7900XTX; `-e Qwen4/RX7900XTX` still resolves to it for compatibility.
+  def self.new(**options) = RX7900XTX.new(**options)
+  def self.valid_options = RX7900XTX.valid_options
+end

@@ -6,6 +6,7 @@ find_path(RUBY_HEADER_DIR ruby.h HINTS "${RUBY_HEADER_HINT}" NO_DEFAULT_PATH REQ
 find_path(RUBY_ARCH_HEADER_DIR ruby/config.h HINTS "${RUBY_ARCH_HEADER_HINT}" NO_DEFAULT_PATH REQUIRED)
 
 get_filename_component(root "${CMAKE_CURRENT_SOURCE_DIR}/../../../../.." ABSOLUTE)
+set(common "${root}/ext/citri/common")
 set(llama_src "${root}/deps/llama.cpp")
 set(BUILD_SHARED_LIBS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
@@ -19,10 +20,11 @@ add_subdirectory("${llama_src}" llama EXCLUDE_FROM_ALL)
 find_package(Vulkan REQUIRED)
 find_package(OpenMP REQUIRED COMPONENTS C)
 
-add_library(citri_qwen4_rx7900xtx MODULE bindings.c compute.c weights.c vocab.c vision.c
+add_library(citri_qwen4_rx7900xtx MODULE bindings.c
+    "${common}/buffer.c" "${common}/compute.c" "${common}/weights.c" "${common}/vocab.c" "${common}/vision.c"
     "${root}/src/compute.c" "${root}/src/compact.c" "${root}/src/weights.c")
 set_target_properties(citri_qwen4_rx7900xtx PROPERTIES LINKER_LANGUAGE CXX)
-target_include_directories(citri_qwen4_rx7900xtx PRIVATE "${root}/src" "${llama_src}/ggml/src" "${llama_src}/tools/mtmd"
+target_include_directories(citri_qwen4_rx7900xtx PRIVATE "${root}/src" "${common}" "${llama_src}/ggml/src" "${llama_src}/tools/mtmd"
     "${RUBY_HEADER_DIR}" "${RUBY_ARCH_HEADER_DIR}")
 target_link_libraries(citri_qwen4_rx7900xtx PRIVATE mtmd llama ggml Vulkan::Vulkan OpenMP::OpenMP_C)
 set_target_properties(citri_qwen4_rx7900xtx PROPERTIES PREFIX "" SUFFIX ".${RUBY_DLEXT}"
