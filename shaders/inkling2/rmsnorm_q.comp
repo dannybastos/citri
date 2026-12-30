@@ -1,0 +1,58 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+// Fused RMSNorm + Q8_0 quantization: writes the normalized row (with the
+// optional weight) as F32 and its 10-word Q8_0 records (the ones quantize_x
+// would produce) in the same dispatch, so the following quantized matvecs read
+// the cached qx instead of re-reading the row (removes ~200 quantize_x
+// dispatches per decode token and the extra pass over the row). One workgroup
+// per row, 256 threads; no local arrays (INKLING2.md lesson 17/18).
+layout(local_size_x=256) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform P {
+    uint x, outv, qx, weight, n, eps_bits, nblocks;
+} p;
+#include "common.glsl"
+shared float red[8];
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 31u, wave = tid >> 5;
+    uint base = p.x + row * p.n;
+    float sum = 0.0;
+    for (uint j = tid; j < p.n; j += 256u) {
+        float v = f32_at(base + j);
+        sum += v * v;
+    }
+    float wsum = subgroupClusteredAdd(sum, 32);
+    if (lane == 0u) red[wave] = wsum;
+    barrier();
+    float total = red[0] + red[1] + red[2] + red[3] + red[4] + red[5] + red[6] + red[7];
+    float inv = 1.0 / sqrt(total / float(p.n) + uintBitsToFloat(p.eps_bits));
+    uint obase = p.outv + row * p.n;
+    uint qbase = p.qx + row * p.nblocks * 10u;
+    for (uint b = tid; b < p.nblocks; b += 256u) {
+        uint j0 = b * 32u;
+        float amax = 0.0;
+        for (uint i = 0u; i < 32u; ++i) {
+            float v = f32_at(base + j0 + i) * inv;
+            if (p.weight != 0u) v *= f32_at(p.weight + j0 + i);
+            w[obase + j0 + i] = floatBitsToUint(v);
+            amax = max(amax, abs(v));
+        }
+        float d = amax / 127.0;
+        float id = amax > 0.0 ? 127.0 / amax : 0.0;
+        uint o = qbase + b * 10u;
+        w[o] = floatBitsToUint(d);
+        int tot = 0;
+        for (uint k = 0u; k < 8u; ++k) {
+            uint word = 0u;
+            for (uint i = 0u; i < 4u; ++i) {
+                int q = int(round(clamp(f32_at(obase + j0 + 4u * k + i) * id, -127.0, 127.0)));
+                tot += q;
+                word |= (uint(q) & 255u) << (8u * i);
+            }
+            w[o + 1u + k] = word;
+        }
+        w[o + 9u] = uint(tot);
+    }
+}

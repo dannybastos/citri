@@ -1,7 +1,6 @@
 #version 460
 #extension GL_EXT_integer_dot_product : require
 #extension GL_EXT_control_flow_attributes : require
-#extension GL_KHR_shader_subgroup_clustered : require
 // Fused matvec list: one workgroup per output row, flat over the sum of the
 // jobs' rows, so matrices with few rows run together with the big ones instead
 // of as their own underfilled dispatches. All jobs share the activation row
@@ -21,14 +20,15 @@ layout(push_constant) uniform P {
 #include "quant_int.glsl"
 // Named scalars instead of an acc array (INKLING2.md lesson 17/18).
 // Rows past nb clamp to the last row of the tile and are never written, so
-// the hot loop has no per-row conditionals.
+// the hot loop has no per-row conditionals. The reduction mirrors
+// quant_matvec_tiled (tree over the 64 threads) so the fused path is
+// bit-identical to the per-matvec one.
 #define LIST_TILE_ACC(t) a##t += chunk_dot(ch, p.qx + (min(base + (t), p.batch - 1u) * chunks + c) * 10u);
-#define LIST_TILE_WAVE(t) red[(t) * 2u + wave] = subgroupClusteredAdd(a##t, 32);
-shared float red[32];
+#define LIST_TILE_RED(t) if ((t) < nb) red[(t) * 64u + tid] = a##t;
+shared float red[1024];
 void main() {
     uint gid = gl_WorkGroupID.x;
     uint tid = gl_LocalInvocationID.x;
-    uint lane = tid & 31u, wave = tid >> 5;
     uint j = 0u;
     for (uint i = 1u; i < p.n_jobs; ++i) {
         if (gid >= w[p.desc + (p.job_base + i) * 5u + 2u]) j = i;
@@ -53,10 +53,13 @@ void main() {
                 load_chunk(qtype, row_start, c, ch);
                 partial += chunk_dot(ch, p.qx + c * 10u);
             }
-            float wsum = subgroupClusteredAdd(partial, 32);
-            if (lane == 0u) red[wave] = wsum;
+            red[tid] = partial;
             barrier();
-            if (tid == 0u) w[outv + row] = floatBitsToUint(red[0] + red[1]);
+            for (uint s = 32u; s > 0u; s >>= 1u) {
+                if (tid < s) red[tid] += red[tid + s];
+                barrier();
+            }
+            if (tid == 0u) w[outv + row] = floatBitsToUint(red[0]);
             return;
         }
         for (uint base = 0u; base < p.batch; base += 16u) {
@@ -71,14 +74,19 @@ void main() {
                 LIST_TILE_ACC(8) LIST_TILE_ACC(9) LIST_TILE_ACC(10) LIST_TILE_ACC(11)
                 LIST_TILE_ACC(12) LIST_TILE_ACC(13) LIST_TILE_ACC(14) LIST_TILE_ACC(15)
             }
-            LIST_TILE_WAVE(0) LIST_TILE_WAVE(1) LIST_TILE_WAVE(2) LIST_TILE_WAVE(3)
-            LIST_TILE_WAVE(4) LIST_TILE_WAVE(5) LIST_TILE_WAVE(6) LIST_TILE_WAVE(7)
-            LIST_TILE_WAVE(8) LIST_TILE_WAVE(9) LIST_TILE_WAVE(10) LIST_TILE_WAVE(11)
-            LIST_TILE_WAVE(12) LIST_TILE_WAVE(13) LIST_TILE_WAVE(14) LIST_TILE_WAVE(15)
+            LIST_TILE_RED(0) LIST_TILE_RED(1) LIST_TILE_RED(2) LIST_TILE_RED(3)
+            LIST_TILE_RED(4) LIST_TILE_RED(5) LIST_TILE_RED(6) LIST_TILE_RED(7)
+            LIST_TILE_RED(8) LIST_TILE_RED(9) LIST_TILE_RED(10) LIST_TILE_RED(11)
+            LIST_TILE_RED(12) LIST_TILE_RED(13) LIST_TILE_RED(14) LIST_TILE_RED(15)
             barrier();
+            for (uint s = 32u; s > 0u; s >>= 1u) {
+                if (tid < s)
+                    for (uint t = 0u; t < nb; ++t) red[t * 64u + tid] += red[t * 64u + tid + s];
+                barrier();
+            }
             if (tid == 0u) {
                 for (uint t = 0u; t < nb; ++t)
-                    w[outv + (base + t) * jrows + row] = floatBitsToUint(red[t * 2u] + red[t * 2u + 1u]);
+                    w[outv + (base + t) * jrows + row] = floatBitsToUint(red[t * 64u]);
             }
             barrier();
         }
@@ -90,13 +98,17 @@ void main() {
             float partial = 0.0;
             for (uint b = tid; b < blocks; b += 64u)
                 partial += scalar_block_dot(qtype, row_start + b * block_bytes, b, p.x + (base + t) * p.cols + b * elems);
-            float wsum = subgroupClusteredAdd(partial, 32);
-            if (lane == 0u) red[t * 2u + wave] = wsum;
+            red[t * 64u + tid] = partial;
         }
         barrier();
+        for (uint s = 32u; s > 0u; s >>= 1u) {
+            if (tid < s)
+                for (uint t = 0u; t < nb; ++t) red[t * 64u + tid] += red[t * 64u + tid + s];
+            barrier();
+        }
         if (tid == 0u) {
             for (uint t = 0u; t < nb; ++t)
-                w[outv + (base + t) * jrows + row] = floatBitsToUint(red[t * 2u] + red[t * 2u + 1u]);
+                w[outv + (base + t) * jrows + row] = floatBitsToUint(red[t * 64u]);
         }
         barrier();
     }

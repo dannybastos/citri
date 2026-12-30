@@ -13,7 +13,7 @@ class Citri::Engine::Inkling2::RX7900XTX
     SHADERS = %w[
       rmsnorm f32matvec quant_matvec l2clip conv mix control_apply router_topk situ
       kv_store attn_scores attn_softmax attn_values sigmoid_mul add_scaled softcap fill_zero quantize_x quant_matvec_tiled f32matvec_tiled
-      attn_rows f32matmul moe_plan moe_gate_up_situ moe_down moe_combine quant_matvec_list
+      attn_rows f32matmul moe_plan moe_gate_up_situ moe_down moe_combine quant_matvec_list rmsnorm_q
     ].freeze
     QTYPE_IDS = {
       'Q8_0' => 8, 'IQ4_NL' => 20, 'Q2_0' => 42, 'Q4_K' => 12, 'Q5_K' => 13, 'Q6_K' => 14,
@@ -325,16 +325,21 @@ class Citri::Engine::Inkling2::RX7900XTX
         end
       end
 
-      # Attention projections that share one activation row, per layer kind:
-      # [input index, [[key, tensor suffix], ...]]. SWA layers reuse the attn
-      # norm for every projection; global layers have separate q/k/v norms.
+      # Attention projections in the original emission order: [key, tensor
+      # suffix, input index]. Non-loop SWA layers reuse the attn norm for every
+      # projection (inputs = [norm, norm, norm]); the loop passes (swa_loop)
+      # and the global layers have three distinct norms (q/k/v), so k and v
+      # read inputs[1] and inputs[2] there.
       ATTN_JOBS = {
-        swa: [[0, [%w[q attn_q.weight], %w[k attn_k.weight], %w[v attn_v.weight],
-                   %w[rel attn_rel.weight], %w[gate attn_gate.weight], %w[sink attn_sink_proj.weight]]]],
-        global: [[0, [%w[q attn_q.weight], %w[rel attn_rel.weight], %w[gate attn_gate.weight],
-                      %w[sink attn_sink_proj.weight]]],
-                 [1, [%w[k attn_k.weight], %w[dyn_k attn_k_conv_proj.weight]]],
-                 [2, [%w[v attn_v.weight], %w[dyn_v attn_v_conv_proj.weight]]]]
+        swa: [['q', 'attn_q.weight', 0], ['k', 'attn_k.weight', 0], ['v', 'attn_v.weight', 0],
+              ['rel', 'attn_rel.weight', 0], ['gate', 'attn_gate.weight', 0], ['sink', 'attn_sink_proj.weight', 0]],
+        swa_loop: [['q', 'attn_q.weight', 0], ['k', 'attn_k.weight', 1], ['v', 'attn_v.weight', 2],
+                   ['rel', 'attn_rel.weight', 0], ['gate', 'attn_gate.weight', 0],
+                   ['sink', 'attn_sink_proj.weight', 0]],
+        global: [['q', 'attn_q.weight', 0], ['k', 'attn_k.weight', 1], ['v', 'attn_v.weight', 2],
+                 ['rel', 'attn_rel.weight', 0], ['gate', 'attn_gate.weight', 0],
+                 ['sink', 'attn_sink_proj.weight', 0], ['dyn_k', 'attn_k_conv_proj.weight', 1],
+                 ['dyn_v', 'attn_v_conv_proj.weight', 2]]
       }.freeze
 
       # Static descriptor table for the fused projections (quant_matvec_list):
@@ -344,16 +349,18 @@ class Citri::Engine::Inkling2::RX7900XTX
         words = []
         @fusion = {}
         @layers.each do |phys|
-          groups = ATTN_JOBS[@model.swa_physical?(phys) ? :swa : :global]
-          groups.each do |input_idx, list|
-            base = words.size / 5
-            total = 0
-            list.each do |_key, name|
-              info = layer_tensor(phys, name)
-              words.concat([info[:offset], info[:rows], total, QTYPE_IDS.fetch(info[:type]), info[:row_bytes]])
-              total += info[:rows]
+          kinds = @model.swa_physical?(phys) ? %i[swa swa_loop] : %i[global]
+          kinds.each do |kind|
+            ATTN_JOBS.fetch(kind).group_by { |_, _, input_idx| input_idx }.sort.each do |input_idx, list|
+              base = words.size / 5
+              total = 0
+              list.each do |_key, name, _|
+                info = layer_tensor(phys, name)
+                words.concat([info[:offset], info[:rows], total, QTYPE_IDS.fetch(info[:type]), info[:row_bytes]])
+                total += info[:rows]
+              end
+              @fusion[[phys, kind, input_idx]] = [base, list.size, total]
             end
-            @fusion[[phys, input_idx]] = [base, list.size, total]
           end
         end
         @desc = words.pack('L*')
@@ -445,10 +452,20 @@ class Citri::Engine::Inkling2::RX7900XTX
 
       def bits(value) = Graph.bits(value)
 
-      def rmsnorm(s, x, n:, rows: 1, weight: 0, eps: nil, out_stride: 0)
+      # With quant: true the norm also writes the Q8_0 records of the result
+      # (rmsnorm_q.comp) and caches them as the qx of `out`, so the following
+      # quantized matvecs skip their quantize_x dispatch.
+      def rmsnorm(s, x, n:, rows: 1, weight: 0, eps: nil, out_stride: 0, quant: false)
         out = s.alloc(rows * n)
         eps_bits = eps.nil? ? bits(@model.arch('attention.layer_norm_rms_epsilon')) : eps
-        s.emit('rmsnorm', [x, out, weight, n, eps_bits, out_stride], rows)
+        if quant && out_stride.zero?
+          blocks = n / 32
+          qx = s.alloc(rows * blocks * 10)
+          s.emit('rmsnorm_q', [x, out, qx, weight, n, eps_bits, blocks], rows)
+          s.qx_cache[out] = qx
+        else
+          s.emit('rmsnorm', [x, out, weight, n, eps_bits, out_stride], rows)
+        end
         out
       end
 
@@ -620,31 +637,33 @@ class Citri::Engine::Inkling2::RX7900XTX
 
       # Emits the attention input projections as fused quant_matvec_list
       # dispatches, one per group of tensors that read the same activation row.
-      def attn_projections(s, phys, swa, inputs)
-        return attn_projections_single(s, phys, swa, inputs) unless ENV['CITRON_NO_LIST'].to_s.empty?
+      # The output buffers are allocated in the original projection order so
+      # the arena layout does not drift from the per-matvec path.
+      def attn_projections(s, phys, swa, loop_ctx, inputs)
+        return attn_projections_single(s, phys, swa, loop_ctx, inputs) unless ENV['CITRON_NO_LIST'].to_s.empty?
+        kind = swa ? (loop_ctx ? :swa_loop : :swa) : :global
+        rows = s.rows
+        outs = ATTN_JOBS.fetch(kind).map { |key, name, idx| [key, name, idx, layer_tensor(phys, name)] }
+        outs.each { |o| o << s.alloc(rows * o[3][:rows]) }
         out = {}
-        ATTN_JOBS[swa ? :swa : :global].each do |input_idx, list|
-          base, count, total = @fusion.fetch([phys, input_idx])
-          rows = s.rows
-          infos = list.map { |key, name| [key, layer_tensor(phys, name)] }
-          outs = infos.map { |key, info| [key, s.alloc(rows * info[:rows])] }
-          qx = infos.any? { |_, info| fast_quant?(info) } ? quantize_input(s, inputs[input_idx], EMBED) : 0
+        outs.group_by { |o| o[2] }.sort.each do |input_idx, list|
+          base, count, total = @fusion.fetch([phys, kind, input_idx])
+          qx = list.any? { |o| fast_quant?(o[3]) } ? quantize_input(s, inputs[input_idx], EMBED) : 0
           params = [inputs[input_idx], qx, @tables_offset, @desc_offset, base, count, EMBED, rows] +
-                   outs.map { |_, o| o }
+                   list.map { |o| o[4] }
           s.emit('quant_matvec_list', params, total)
-          out.merge!(outs.to_h)
+          list.each { |o| out[o[0]] = o[4] }
         end
         out
       end
 
       # Fallback: one matvec dispatch per attention projection (A/B validation
       # with CITRON_NO_LIST=1).
-      def attn_projections_single(s, phys, swa, inputs)
+      def attn_projections_single(s, phys, swa, loop_ctx, inputs)
+        kind = swa ? (loop_ctx ? :swa_loop : :swa) : :global
         out = {}
-        ATTN_JOBS[swa ? :swa : :global].each do |input_idx, list|
-          list.each do |key, name|
-            out[key] = matvec(s, layer_tensor(phys, name), inputs[input_idx])
-          end
+        ATTN_JOBS.fetch(kind).each do |key, name, input_idx|
+          out[key] = matvec(s, layer_tensor(phys, name), inputs[input_idx])
         end
         out
       end
@@ -674,21 +693,22 @@ class Citri::Engine::Inkling2::RX7900XTX
           att_in = %w[q k v].each_with_index.map { |ctrl, j| control(s, att_in[j], messages + j * rows * EMBED, phys, ctrl) }
           ffn_msg = messages + 3 * rows * EMBED
         end
+        q_quant = fast_quant?(layer_tensor(phys, 'attn_q.weight'))
         if swa
           if loop_ctx
-            inputs = att_in.map { |x| rmsnorm(s, x, n: EMBED, rows: rows, weight: layer_tensor(phys, 'attn_norm.weight')[:offset]) }
+            inputs = att_in.map { |x| rmsnorm(s, x, n: EMBED, rows: rows, weight: layer_tensor(phys, 'attn_norm.weight')[:offset], quant: q_quant) }
           else
-            norm = rmsnorm(s, att_in[0], n: EMBED, rows: rows, weight: layer_tensor(phys, 'attn_norm.weight')[:offset])
+            norm = rmsnorm(s, att_in[0], n: EMBED, rows: rows, weight: layer_tensor(phys, 'attn_norm.weight')[:offset], quant: q_quant)
             inputs = [norm, norm, norm]
           end
         else
           inputs = [
-            rmsnorm(s, att_in[0], n: EMBED, rows: rows, weight: layer_tensor(phys, 'attn_q_inp_norm.weight')[:offset]),
-            rmsnorm(s, att_in[1], n: EMBED, rows: rows, weight: layer_tensor(phys, 'attn_k_inp_norm.weight')[:offset]),
-            rmsnorm(s, att_in[2], n: EMBED, rows: rows, weight: layer_tensor(phys, 'attn_v_inp_norm.weight')[:offset])
+            rmsnorm(s, att_in[0], n: EMBED, rows: rows, weight: layer_tensor(phys, 'attn_q_inp_norm.weight')[:offset], quant: q_quant),
+            rmsnorm(s, att_in[1], n: EMBED, rows: rows, weight: layer_tensor(phys, 'attn_k_inp_norm.weight')[:offset], quant: fast_quant?(layer_tensor(phys, 'attn_k.weight'))),
+            rmsnorm(s, att_in[2], n: EMBED, rows: rows, weight: layer_tensor(phys, 'attn_v_inp_norm.weight')[:offset], quant: fast_quant?(layer_tensor(phys, 'attn_v.weight')))
           ]
         end
-        proj = attn_projections(s, phys, swa, inputs)
+        proj = attn_projections(s, phys, swa, loop_ctx, inputs)
         qraw = proj.fetch('q')
         kraw = proj.fetch('k')
         vraw = proj.fetch('v')
@@ -757,7 +777,8 @@ class Citri::Engine::Inkling2::RX7900XTX
         query = layer_tensor(phys, 'ffn_res_query.weight')
         ffn_mixed = mix(s, blocks + [cur], query[:offset], 1)
         ffn_in = loop_ctx ? control(s, ffn_mixed, ffn_msg, phys, 'ffn') : ffn_mixed
-        ffn_norm = rmsnorm(s, ffn_in, n: EMBED, rows: rows, weight: layer_tensor(phys, 'ffn_norm.weight')[:offset])
+        ffn_norm = rmsnorm(s, ffn_in, n: EMBED, rows: rows, weight: layer_tensor(phys, 'ffn_norm.weight')[:offset],
+                           quant: fast_quant?(layer_tensor(phys, 'ffn_gate_up_exps.weight')))
 
         router = matvec(s, layer_tensor(phys, 'ffn_gate_inp.weight'), ffn_norm, rows: N_EXPERT, cols: EMBED)
         s.marks["ffn_moe_logits-#{slot}"] = [router, N_EXPERT] if rows == 1
@@ -789,7 +810,8 @@ class Citri::Engine::Inkling2::RX7900XTX
         states = %i[b0 b6 b12 b18 hidden].map { |key| @slot_offset.fetch(key) }
         query = tensor('output_res_query.weight')
         mixed = mix(s, states, query[:offset], 1)
-        normed = rmsnorm(s, mixed, n: EMBED, weight: tensor('output_norm.weight')[:offset])
+        normed = rmsnorm(s, mixed, n: EMBED, weight: tensor('output_norm.weight')[:offset],
+                         quant: fast_quant?(tensor('output.weight')))
         s.marks['result_norm'] = [normed, EMBED]
         logits = matvec(s, tensor('output.weight'), normed)
         cap = bits(@model.arch('final_logit_softcapping'))
