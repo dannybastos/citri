@@ -5,8 +5,9 @@ layout(push_constant) uniform P {
     uint x, qx, nblocks, rows;
 } p;
 #include "common.glsl"
-// Quantizes rows token vectors of nblocks * 32 floats into [rows][nblocks] Q8_0
-// blocks at qx + (r * nblocks + b) * 9.
+// Quantizes rows token vectors of nblocks * 32 floats into [rows][nblocks]
+// Q8_0 records at qx + (r * nblocks + b) * 10: [d][8 q8 words][bsum] (bsum is
+// the signed sum of the 32 quants, read by the integer chunk kernels).
 void main() {
     uint idx = gl_GlobalInvocationID.x;
     if (idx >= p.rows * p.nblocks) return;
@@ -22,14 +23,17 @@ void main() {
     }
     float d = amax / 127.0;
     float id = amax > 0.0 ? 127.0 / amax : 0.0;
-    uint obase = p.qx + idx * 9u;
+    uint obase = p.qx + idx * 10u;
     w[obase] = floatBitsToUint(d);
+    int total = 0;
     for (uint k = 0u; k < 8u; ++k) {
         uint word = 0u;
         for (uint i = 0u; i < 4u; ++i) {
             int q = int(round(clamp(vals[4u * k + i] * id, -127.0, 127.0)));
+            total += q;
             word |= (uint(q) & 255u) << (8u * i);
         }
         w[obase + 1u + k] = word;
     }
+    w[obase + 9u] = uint(total);
 }

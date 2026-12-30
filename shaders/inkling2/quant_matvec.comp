@@ -1,5 +1,9 @@
 #version 460
 #extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+// Full-row quantized matvec: one thread per output row, for matrices with more
+// than 4096 rows (the output head). qx != 0 walks the activation chunks with
+// the integer-dot decoders; qx == 0 keeps the scalar F32 path.
 layout(local_size_x=64) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform P {
@@ -8,6 +12,7 @@ layout(push_constant) uniform P {
 } p;
 #include "common.glsl"
 #include "quant_blocks.glsl"
+#include "quant_int.glsl"
 void main() {
     uint row = gl_GlobalInvocationID.x;
     if (row >= p.rows) return;
@@ -18,8 +23,17 @@ void main() {
     uint block_bytes = quant_block_bytes(p.qtype);
     uint blocks = p.cols / elems;
     float sum = 0.0;
-    for (uint b = 0u; b < blocks; ++b)
-        sum += scalar_block_dot(p.qtype, row_start + b * block_bytes, b, p.x + b * elems);
+    if (p.qx != 0u) {
+        uint chunks = p.cols >> 5;
+        for (uint c = 0u; c < chunks; ++c) {
+            Chunk ch;
+            load_chunk(p.qtype, row_start, c, ch);
+            sum += chunk_dot(ch, p.qx + c * 10u);
+        }
+    } else {
+        for (uint b = 0u; b < blocks; ++b)
+            sum += scalar_block_dot(p.qtype, row_start + b * block_bytes, b, p.x + b * elems);
+    }
     float scale = p.scale_off != 0u ? f32_at(p.scale_off + p.expert) : uintBitsToFloat(p.scale_bits);
     float value = sum * scale;
     if (p.accum != 0u) value += f32_at(p.outv + row);

@@ -1,9 +1,12 @@
 #version 460
 #extension GL_EXT_integer_dot_product : require
-// One workgroup per output row. batch == 1 is the decode matvec (the
-// activation may be Q8_0-quantized in qx); batch > 1 reads F32 activation
-// rows at x + r * cols and writes out + r * rows (tiles of 16 rows reuse the
-// weight blocks).
+#extension GL_EXT_control_flow_attributes : require
+// One workgroup per output row. With qx != 0 (every int-path quantized type)
+// the 64 threads walk the activation chunks (32 columns each) with the
+// integer-dot decoders of quant_int.glsl: the weight chunk is decoded once per
+// tile of up to 16 rows. With qx == 0 the scalar F32 path remains.
+// batch == 1 is the decode matvec; batch > 1 reads F32 activation rows at
+// x + r * cols and writes out + r * rows.
 layout(local_size_x=64) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform P {
@@ -12,6 +15,11 @@ layout(push_constant) uniform P {
 } p;
 #include "common.glsl"
 #include "quant_blocks.glsl"
+#include "quant_int.glsl"
+// The row-tile accumulators must be named scalars: a local array reached by a
+// variable index (or inside a loop the compiler keeps rolled) lands in
+// Function storage and costs an order of magnitude (INKLING2.md lesson 17).
+#define CHUNK_TILE_ACC(t) if ((t) < nb) a##t += chunk_dot(ch, p.qx + ((base + (t)) * chunks + c) * 10u);
 shared float red[1024];
 void main() {
     uint row = gl_WorkGroupID.x;
@@ -23,14 +31,81 @@ void main() {
     uint block_bytes = quant_block_bytes(p.qtype);
     uint blocks = p.cols / elems;
     float scale = p.scale_off != 0u ? f32_at(p.scale_off + p.expert) : uintBitsToFloat(p.scale_bits);
+    if (p.qx != 0u) {
+        uint chunks = p.cols >> 5;
+        if (p.batch == 1u) {
+            float partial = 0.0;
+            for (uint c = tid; c < chunks; c += 64u) {
+                Chunk ch;
+                load_chunk(p.qtype, row_start, c, ch);
+                partial += chunk_dot(ch, p.qx + c * 10u);
+            }
+            red[tid] = partial;
+            barrier();
+            for (uint s = 32u; s > 0u; s >>= 1u) {
+                if (tid < s) red[tid] += red[tid + s];
+                barrier();
+            }
+            if (tid == 0u) {
+                float value = red[0] * scale;
+                if (p.accum != 0u) value += f32_at(p.outv + row);
+                w[p.outv + row] = floatBitsToUint(value);
+            }
+            return;
+        }
+        for (uint base = 0u; base < p.batch; base += 16u) {
+            uint nb = min(16u, p.batch - base);
+            float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0, a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
+            float a8 = 0.0, a9 = 0.0, a10 = 0.0, a11 = 0.0, a12 = 0.0, a13 = 0.0, a14 = 0.0, a15 = 0.0;
+            for (uint c = tid; c < chunks; c += 64u) {
+                Chunk ch;
+                load_chunk(p.qtype, row_start, c, ch);
+                CHUNK_TILE_ACC(0) CHUNK_TILE_ACC(1) CHUNK_TILE_ACC(2) CHUNK_TILE_ACC(3)
+                CHUNK_TILE_ACC(4) CHUNK_TILE_ACC(5) CHUNK_TILE_ACC(6) CHUNK_TILE_ACC(7)
+                CHUNK_TILE_ACC(8) CHUNK_TILE_ACC(9) CHUNK_TILE_ACC(10) CHUNK_TILE_ACC(11)
+                CHUNK_TILE_ACC(12) CHUNK_TILE_ACC(13) CHUNK_TILE_ACC(14) CHUNK_TILE_ACC(15)
+            }
+            if (nb > 0u) red[0u * 64u + tid] = a0;
+            if (nb > 1u) red[1u * 64u + tid] = a1;
+            if (nb > 2u) red[2u * 64u + tid] = a2;
+            if (nb > 3u) red[3u * 64u + tid] = a3;
+            if (nb > 4u) red[4u * 64u + tid] = a4;
+            if (nb > 5u) red[5u * 64u + tid] = a5;
+            if (nb > 6u) red[6u * 64u + tid] = a6;
+            if (nb > 7u) red[7u * 64u + tid] = a7;
+            if (nb > 8u) red[8u * 64u + tid] = a8;
+            if (nb > 9u) red[9u * 64u + tid] = a9;
+            if (nb > 10u) red[10u * 64u + tid] = a10;
+            if (nb > 11u) red[11u * 64u + tid] = a11;
+            if (nb > 12u) red[12u * 64u + tid] = a12;
+            if (nb > 13u) red[13u * 64u + tid] = a13;
+            if (nb > 14u) red[14u * 64u + tid] = a14;
+            if (nb > 15u) red[15u * 64u + tid] = a15;
+            barrier();
+            for (uint s = 32u; s > 0u; s >>= 1u) {
+                if (tid < s)
+                    for (uint t = 0u; t < nb; ++t) red[t * 64u + tid] += red[t * 64u + tid + s];
+                barrier();
+            }
+            if (tid == 0u) {
+                for (uint t = 0u; t < nb; ++t) {
+                    float value = red[t * 64u] * scale;
+                    if (p.accum != 0u) value += f32_at(p.outv + (base + t) * p.rows + row);
+                    w[p.outv + (base + t) * p.rows + row] = floatBitsToUint(value);
+                }
+            }
+            barrier();
+        }
+        return;
+    }
     if (p.batch == 1u) {
         float partial = 0.0;
         for (uint b = tid; b < blocks; b += 64u)
             partial += scalar_block_dot(p.qtype, row_start + b * block_bytes, b, p.x + b * elems);
         red[tid] = partial;
         barrier();
-        for (uint stride = 32u; stride > 0u; stride >>= 1u) {
-            if (tid < stride) red[tid] += red[tid + stride];
+        for (uint s = 32u; s > 0u; s >>= 1u) {
+            if (tid < s) red[tid] += red[tid + s];
             barrier();
         }
         if (tid == 0u) {
@@ -40,22 +115,20 @@ void main() {
         }
         return;
     }
+    // Scalar fallback (F16/BF16 and CITRON_SCALAR rollback): one row at a time
+    // keeps a single scalar_block_dot instance and no local arrays.
     for (uint base = 0u; base < p.batch; base += 16u) {
         uint nb = min(16u, p.batch - base);
-        float acc[16];
-        for (uint t = 0u; t < 16u; ++t) acc[t] = 0.0;
-        for (uint b = tid; b < blocks; b += 64u) {
-            uint waddr = row_start + b * block_bytes;
-            for (uint t = 0u; t < nb; ++t) {
-                uint qbase = p.qx != 0u ? p.qx + ((base + t) * blocks + b) * 9u : 0u;
-                acc[t] += block_dot_at(p.qtype, waddr, b, p.x + (base + t) * p.cols + b * elems, qbase);
-            }
+        for (uint t = 0u; t < nb; ++t) {
+            float partial = 0.0;
+            for (uint b = tid; b < blocks; b += 64u)
+                partial += scalar_block_dot(p.qtype, row_start + b * block_bytes, b, p.x + (base + t) * p.cols + b * elems);
+            red[t * 64u + tid] = partial;
         }
-        for (uint t = 0u; t < nb; ++t) red[t * 64u + tid] = acc[t];
         barrier();
-        for (uint stride = 32u; stride > 0u; stride >>= 1u) {
-            if (tid < stride)
-                for (uint t = 0u; t < nb; ++t) red[t * 64u + tid] += red[t * 64u + tid + stride];
+        for (uint s = 32u; s > 0u; s >>= 1u) {
+            if (tid < s)
+                for (uint t = 0u; t < nb; ++t) red[t * 64u + tid] += red[t * 64u + tid + s];
             barrier();
         }
         if (tid == 0u) {

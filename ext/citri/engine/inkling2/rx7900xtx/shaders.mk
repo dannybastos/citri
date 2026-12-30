@@ -13,5 +13,5 @@ all: $(addprefix build/inkling2/,$(addsuffix .spv,$(INKLING2_SHADERS)))
 build/inkling2:
 	mkdir -p $@
 
-$(addprefix build/inkling2/,$(addsuffix .spv,$(INKLING2_SHADERS))): build/inkling2/%.spv: shaders/inkling2/%.comp shaders/inkling2/common.glsl shaders/inkling2/quant_blocks.glsl | build/inkling2
+$(addprefix build/inkling2/,$(addsuffix .spv,$(INKLING2_SHADERS))): build/inkling2/%.spv: shaders/inkling2/%.comp shaders/inkling2/common.glsl shaders/inkling2/quant_blocks.glsl shaders/inkling2/quant_int.glsl | build/inkling2
 	glslc --target-env=vulkan1.3 -O $< -o $@

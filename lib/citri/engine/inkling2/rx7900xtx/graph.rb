@@ -416,15 +416,20 @@ class Citri::Engine::Inkling2::RX7900XTX
         out
       end
 
+      # Quantized weight types with an integer-dot chunk decoder in
+      # shaders/inkling2/quant_int.glsl (F16/BF16 and IQ1_M stay scalar).
+      INT_TYPES = %w[Q8_0 IQ4_NL Q2_0 Q4_K Q5_K Q6_K IQ4_XS IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S IQ1_S].freeze
+
       def fast_quant?(info)
-        %w[Q8_0 IQ4_NL].include?(info[:type])
+        INT_TYPES.include?(info[:type]) && ENV['CITRON_SCALAR'].to_s.empty?
       end
 
-      # Quantizes rows token vectors of cols F32 values to Q8_0 blocks for the
-      # integer-dot matvec kernels (out: [rows * blocks * 9] words).
+      # Quantizes rows token vectors of cols F32 values to Q8_0 records for the
+      # integer-dot matvec kernels: [d][8 q8 words][bsum] per 32 columns
+      # (out: [rows * blocks * 10] words).
       def quantize_rows(s, x, cols, rows)
         blocks = cols / 32
-        out = s.alloc(rows * blocks * 9)
+        out = s.alloc(rows * blocks * 10)
         s.emit('quantize_x', [x, out, blocks, rows], (rows * blocks + 63) / 64)
         out
       end
@@ -464,7 +469,10 @@ class Citri::Engine::Inkling2::RX7900XTX
           qx = fast_quant?(info) ? quantize_input(s, x, cols) : 0
           params = [info[:offset], x, out, rows, cols, QTYPE_IDS.fetch(info[:type]),
                     info[:row_bytes], info[:expert_stride_bytes], 0, bits(1.0), 0, 0, 0, @tables_offset, qx, batch]
-          if rows <= 4096
+          # The full-row kernel (one thread per row, for the 201k-row head)
+          # is only kept for the scalar fallback: with the integer chunk path
+          # the tiled kernel is 4x faster on the head (0.9 vs 17 ms/token).
+          if rows <= 4096 || qx != 0
             s.emit('quant_matvec_tiled', params, rows)
           else
             raise ArgumentError, "batch #{batch} with #{rows} quantized rows needs the tiled kernel" if batch > 1

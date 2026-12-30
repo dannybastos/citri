@@ -1,9 +1,11 @@
 #version 460
 #extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
 // Batched routed expert gate/up projection and SITU activation: one workgroup
-// per output row (n_ff), walking the experts' job lists. For each expert the
-// weight rows are read once per tile of its jobs; act is written as
-// [job * n_ff + row].
+// per output row (n_ff), walking the experts' job lists. The weight chunks are
+// read once per tile of up to 8 jobs (integer-dot decoders with the Q8
+// activation chunks when qx != 0, the scalar F32 path otherwise); act is
+// written as [job * n_ff + row].
 layout(local_size_x=64) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform P {
@@ -12,13 +14,20 @@ layout(push_constant) uniform P {
 } p;
 #include "common.glsl"
 #include "quant_blocks.glsl"
+#include "quant_int.glsl"
+// Named scalars instead of ag/au arrays: a local array the compiler keeps in
+// Function storage costs an order of magnitude (INKLING2.md lesson 17).
+#define GATE_ACC(t) if ((t) < nb) { ag##t += chunk_dot(cg, p.qx + (stok[(t)] * chunks + c) * 10u); }
+#define UP_ACC(t) if ((t) < nb) { au##t += chunk_dot(cu, p.qx + (stok[(t)] * chunks + c) * 10u); }
 shared float red[1024];
+shared uint stok[8];
 void main() {
     uint row = gl_WorkGroupID.x;
     uint tid = gl_LocalInvocationID.x;
     uint elems = quant_block_elems(p.qtype);
     uint block_bytes = quant_block_bytes(p.qtype);
     uint blocks = p.cols / elems;
+    uint chunks = p.cols >> 5;
     float beta = uintBitsToFloat(p.beta_bits);
     float lb = uintBitsToFloat(p.lb_bits);
     for (uint e = 0u; e < 128u; ++e) {
@@ -29,22 +38,46 @@ void main() {
         uint up_row = gate_row + p.n_ff * p.row_bytes;
         for (uint at = 0u; at < cnt; at += 8u) {
             uint nb = min(8u, cnt - at);
-            float ag[8];
-            float au[8];
-            for (uint t = 0u; t < 8u; ++t) { ag[t] = 0.0; au[t] = 0.0; }
-            for (uint b = tid; b < blocks; b += 64u) {
-                uint gb = gate_row + b * block_bytes;
-                uint ub = up_row + b * block_bytes;
+            float ag0 = 0.0, ag1 = 0.0, ag2 = 0.0, ag3 = 0.0, ag4 = 0.0, ag5 = 0.0, ag6 = 0.0, ag7 = 0.0;
+            float au0 = 0.0, au1 = 0.0, au2 = 0.0, au3 = 0.0, au4 = 0.0, au5 = 0.0, au6 = 0.0, au7 = 0.0;
+            if (p.qx != 0u) {
+                if (tid < nb) stok[tid] = w[p.order + e * p.stride + at + tid] / p.n_used;
+                barrier();
+                for (uint c = tid; c < chunks; c += 64u) {
+                    {
+                        Chunk cg;
+                        load_chunk(p.qtype, gate_row, c, cg);
+                        GATE_ACC(0) GATE_ACC(1) GATE_ACC(2) GATE_ACC(3)
+                        GATE_ACC(4) GATE_ACC(5) GATE_ACC(6) GATE_ACC(7)
+                    }
+                    {
+                        Chunk cu;
+                        load_chunk(p.qtype, up_row, c, cu);
+                        UP_ACC(0) UP_ACC(1) UP_ACC(2) UP_ACC(3)
+                        UP_ACC(4) UP_ACC(5) UP_ACC(6) UP_ACC(7)
+                    }
+                }
+                if (nb > 0u) { red[0u * 64u + tid] = ag0; red[8u * 64u + tid] = au0; }
+                if (nb > 1u) { red[1u * 64u + tid] = ag1; red[9u * 64u + tid] = au1; }
+                if (nb > 2u) { red[2u * 64u + tid] = ag2; red[10u * 64u + tid] = au2; }
+                if (nb > 3u) { red[3u * 64u + tid] = ag3; red[11u * 64u + tid] = au3; }
+                if (nb > 4u) { red[4u * 64u + tid] = ag4; red[12u * 64u + tid] = au4; }
+                if (nb > 5u) { red[5u * 64u + tid] = ag5; red[13u * 64u + tid] = au5; }
+                if (nb > 6u) { red[6u * 64u + tid] = ag6; red[14u * 64u + tid] = au6; }
+                if (nb > 7u) { red[7u * 64u + tid] = ag7; red[15u * 64u + tid] = au7; }
+            } else {
                 for (uint t = 0u; t < nb; ++t) {
-                    uint job = w[p.order + e * p.stride + at + t];
-                    uint token = job / p.n_used;
-                    uint qbase = p.qx != 0u ? p.qx + (token * blocks + b) * 9u : 0u;
-                    uint xb = p.x + token * p.cols + b * elems;
-                    ag[t] += block_dot_at(p.qtype, gb, b, xb, qbase);
-                    au[t] += block_dot_at(p.qtype, ub, b, xb, qbase);
+                    uint token = w[p.order + e * p.stride + at + t] / p.n_used;
+                    float gate = 0.0, up = 0.0;
+                    for (uint b = tid; b < blocks; b += 64u) {
+                        uint xb = p.x + token * p.cols + b * elems;
+                        gate += scalar_block_dot(p.qtype, gate_row + b * block_bytes, b, xb);
+                        up += scalar_block_dot(p.qtype, up_row + b * block_bytes, b, xb);
+                    }
+                    red[t * 64u + tid] = gate;
+                    red[(8u + t) * 64u + tid] = up;
                 }
             }
-            for (uint t = 0u; t < nb; ++t) { red[t * 64u + tid] = ag[t]; red[(8u + t) * 64u + tid] = au[t]; }
             barrier();
             for (uint s = 32u; s > 0u; s >>= 1u) {
                 if (tid < s)
