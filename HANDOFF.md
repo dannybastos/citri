@@ -28,6 +28,9 @@ e como reproduzir tudo. **Depois de qualquer compactação: reler `HANDOFF.md`
      lugar de `order`, sem `moe_plan`) + redução por subgroup nos dois MoE.
   8. `d827af8` — **F3**: `router_topk` com `subgroupClusteredMax/Min`;
      `f32matvec_tiled` com grade `rows × ceil(batch/16)`.
+  9. *(este commit)* — **F3**: kernels MoE com workgroups de 1 wave (32
+     threads, sem shared nem `barrier()`; `bench-kernels.rb` ganhou
+     `gemvtypes`/`moetypes`/`moesweep`).
 
 ## 2. Fases: o que está pronto e o que não está
 
@@ -84,6 +87,11 @@ Feito:
   full-row é 4,6× mais lento no caminho inteiro.
 - **MoE no decode**: `moe_batch` também para rows == 1 (grade linha × slot,
   `ids` como ordem, sem `moe_plan`); 32 → 5 dispatches por execução de camada.
+- **MoE sem barreiras**: `moe_gate_up_situ`/`moe_down` usam 1 wave (32
+  threads) por workgroup e `subgroupClusteredAdd` sobre o workgroup inteiro
+  (nenhum `barrier()`, nenhum shared); tokens/jobs do tile em registradores
+  (`LOAD_TOK`/`LOAD_JOB`). Passe de 128 linhas: 407 → 377 ms
+  (moe_gate_up_situ 134 → 108, moe_down 75 → 71).
 - **Kernels pequenos**: `rmsnorm`, `mix`, `f32matvec_tiled` com 256 threads e
   `subgroupClusteredAdd` (1 barreira em vez de 6–7);
   `router_topk` com `subgroupClusteredMax`+`Min`;
@@ -98,7 +106,8 @@ Feito:
 Restante de F3 (ver §5):
 - WMMA/cooperative matrix (gfx11/gfx12) para os matvecs quantizados — o ganho
   restante de 5–10× está na decodificação do chunk de peso (~40–90 instr por
-  32 pesos) e no dp4a.
+  32 pesos) e no dp4a. Antes disso, barato: tabelas de grid em shared ou
+  leitura de 64 bits do par de words (IQ1_S 124 GB/s vs Q6_K 553 GB/s).
 - Fusions para cortar dispatches (~2200 por passe de 128 linhas, ~2500/token,
   ~5 µs de barreira por dispatch): `rmsnorm+quantize_x`, `sigmoid_mul+
   quantize_x`, matvecs de atenção que compartilham o mesmo `qx` (q/k/v/gate/
@@ -106,10 +115,12 @@ Restante de F3 (ver §5):
 - Atenção para contexto longo (`attn_rows` é O(n_keys) por linha×head; falta
   perfil com N=2048+).
 - Links device→device no decode (hoje 24 submissões + cópias host/token).
-- Otimizações locais ainda abertas: `moe_gate_up_situ`/`moe_down` (lote e
-  decode) são limitados por latência da decodificação (1–2 chunks em voo por
-  thread); Q2_0 usa expansão SWAR (11 ops/4 elementos) e poderia usar uma LUT
-  (256×4 B) anexada a `build/iq-tables.bin`.
+- Otimizações locais ainda abertas: `moe_gate_up_situ`/`moe_down` já estão sem
+  barreiras (1 wave/WG), mas ainda a ~50–70 GB/s de banda efetiva — o
+  decodificador IQ (tabelas de grid com thrash de L1) é o limitante; Q2_0 usa
+  expansão SWAR (11 ops/4 elementos) e poderia usar uma LUT (256×4 B) anexada
+  a `build/iq-tables.bin` (ganho pequeno: o bench por tipo mostrou Q2_0 já
+  entre os mais rápidos).
 
 ## 3. Profiling por kernel — números atuais
 
@@ -162,16 +173,27 @@ router_topk 3,2% · mix 2,2% · attn_rows 2,2% · kv_store 1,9% · conv 1,7% · 
 (baseline F2: 417,6 ms/run; moe_gate_up_situ 132, quant_matvec_tiled 120,
 moe_down 34, f32matvec_tiled 37,6, f32matmul 31, rmsnorm 34,7.)
 
-### R9700, IQ3_S — perfil lote WIDTH=128 (407 ms por passe de 128 linhas)
+### R9700, IQ3_S — perfil lote WIDTH=128 (377 ms por passe de 128 linhas)
 ```
-moe_gate_up_situ  33,2%  (48× 2,81 ms)
-quant_matvec_tiled 29,7% (352× 0,344 ms)
-moe_down          18,3%  (48× 1,55 ms)
-f32matvec_tiled    5,9%  (336× 0,072 ms)
-attn_rows          4,3%  (48× 0,36 ms)
-conv 1,9% · quantize_x 1,9% (248×) · moe_plan 1,1% · mix 0,6% · kv_store 0,4%
+quant_matvec_tiled 32,2% (352× 0,345 ms)
+moe_gate_up_situ  28,7%  (48× 2,26 ms)
+moe_down          18,8%  (48× 1,48 ms)
+f32matvec_tiled    6,5%  (336× 0,073 ms)
+attn_rows          4,7%  (48× 0,37 ms)
+conv 2,0% · quantize_x 1,9% (248× 0,029 ms)
 ```
 (baseline F2 neste modo: 506 ms.)
+
+### Bench por qtype (`build/bench-kernels.rb gemvtypes` / `moetypes`)
+```
+quant_matvec_tiled 3072x2304: batch 1 0,016–0,029 ms; batch 16 0,071–0,084 ms
+  (uniforme entre os 13 tipos — a decodificação não domina este kernel)
+moe_gate_up_situ (16 experts, 1/8 jobs por expert) banda efetiva da 1 job:
+  Q6_K 553 GB/s · Q8_0 465 · IQ3_S 245 · IQ4_NL 235 · IQ4_XS 215 · Q2_0 213
+  · IQ3_XXS 204 · Q5_K 201 · Q4_K 200 · IQ2_S 192 · IQ2_XS 184 · IQ2_XXS 166
+  · IQ1_S 124  (gargalo: tabelas de grid 2–16 KB com thrash de L1)
+moesweep IQ1_S gate_up (16 experts, per = 1/2/4/8): 0,121 / 0,134 / 0,165 / 0,223 ms
+```
 
 ### Benchmarks isolados (`build/bench-kernels.rb`, ms por dispatch)
 ```

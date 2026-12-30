@@ -601,17 +601,17 @@ echo "The capital of France is" | ruby -Ilib bin/citri -e Inkling2 \
   repetições, wall/N).
 - **Desempenho F3 (R9700, IQ3_S; baseline de F2 entre parênteses)**:
   - prefill 421 tokens (`build/gen-prefill-bench.rb`, top=1377 nos dois):
-    `batch=128` 9,35 s (50 tok/s) → **1,72 s (245 tok/s)**; `batch=16`
-    9,8 s → 2,83 s (149 tok/s);
+    `batch=128` 9,35 s (50 tok/s) → **1,63 s (258 tok/s)**; `batch=16`
+    9,8 s → 2,74 s (154 tok/s);
   - decode (`build/gen.rb`, 18 tokens, temp 0): 64,6 ms/token (15,5 tok/s) →
-    **38,6 ms/token (25,9 tok/s)**; com `CITRON_SCALAR=1` (rollback) 53,5
+    **38,3 ms/token (26,1 tok/s)**; com `CITRON_SCALAR=1` (rollback) 53,5
     ms/token;
   - perfil lote/WIDTH=16: 417,6 → **96,4 ms/run** (moe_gate_up_situ 132 → 27,
     quant_matvec_tiled 120 → 19,5, moe_down 34 → 17,4, f32matvec_tiled 37,6 →
     9,6, rmsnorm 34,7 → 8,7);
-  - perfil lote/WIDTH=128: 506 → 407 ms por passe de 128 linhas
-    (moe_gate_up_situ 134, quant_matvec_tiled 121, moe_down 75,
-    f32matvec_tiled 24, attn_rows 17, conv 7,6, quantize_x 7,6);
+  - perfil lote/WIDTH=128: 506 → 377 ms por passe de 128 linhas
+    (quant_matvec_tiled 121, moe_gate_up_situ 108, moe_down 71,
+    f32matvec_tiled 24, attn_rows 18, conv 7,7, quantize_x 7,2);
   - perfil decode: 68,0 → **26,7 ms/run** (quant_matvec_tiled 22,8 → 6,1,
     rmsnorm 10,5 → 3,9, router_topk 3,1 → ~0,4, f32matvec_tiled → 2,5,
     moe_gate_up_situ 2,6, moe_down 2,7, mix 2,3);
@@ -970,8 +970,8 @@ Implementado e validado no R9700 (detalhes em §6 e números em §8).
 Baseline (F2): decode 64,6 ms/token (15,5 tok/s), prefill 421 tokens 9,35 s
 (50 tok/s), lote/WIDTH=16 417,6 ms, ~2200 dispatches/passe de 128 linhas e
 ~2500/token, 12 dos 14 tipos GGUF em caminho escalar F32.
-Estado atual (ver §8): decode 38,6 ms/token (25,9 tok/s), prefill 245 tok/s,
-lote/WIDTH=16 96,4 ms, lote/WIDTH=128 407 ms, 13 tipos em caminho inteiro/dp4a
+Estado atual (ver §8): decode 38,3 ms/token (26,1 tok/s), prefill 258 tok/s,
+lote/WIDTH=16 96,4 ms, lote/WIDTH=128 377 ms, 13 tipos em caminho inteiro/dp4a
 (`quant_int.glsl`), `CITRON_SCALAR=1` volta ao caminho escalar.
 
 - [x] **Perfilar por kernel antes de otimizar**: timestamps por dispatch
@@ -993,9 +993,27 @@ lote/WIDTH=16 96,4 ms, lote/WIDTH=128 407 ms, 13 tipos em caminho inteiro/dp4a
 - [ ] WMMA/cooperative matrix (gfx11/gfx12) para os matvecs quantizados em
       lote (o ganho restante de 5–10× vem daqui; hoje o gargalo é a
       decodificação por chunk + dp4a, ~40–90 instr por 32 pesos).
+- [x] medir por qtype (`build/bench-kernels.rb` `gemvtypes`/`moetypes`) e
+      remover as barreiras por expert tile do MoE: workgroups de 1 wave (32
+      threads) com `subgroupClusteredAdd` sobre o workgroup inteiro, sem shared
+      nem `barrier()` (grade linha × slot no decode e tiles de jobs no lote).
+      Passe de 128 linhas: moe_gate_up_situ 134 → 108 ms, moe_down 75 → 71 ms;
+      bench: 8 jobs/expert 0,283 → 0,223 ms.
+- [ ] LUTs/reestruturação dos decodificadores IQ: o bench por tipo mostrou
+      `quant_matvec_tiled` uniforme entre tipos (0,071–0,084 ms no batch 16,
+      então Q2_0/IQ4_NL LUT não é o gargalo ali) e, na banda efetiva do MoE,
+      Q6_K 553 GB/s e Q8_0 465 GB/s contra IQ1_S 124, IQ2_XXS 166, IQ2_XS 184 —
+      as tabelas de grid (iq1s 16 KB) sofrem thrash de L1 no streaming de
+      pesos; candidatos: ler o par de words do grid como 64 bits, reduzir
+      `ksigns`/`negate_bytes`, ou manter a tabela em shared.
 - [ ] fusions para cortar dispatches (`rmsnorm+quantize_x`, `sigmoid_mul+
       quantize_x`, matvecs de atenção que compartilham o mesmo x: q/k/v/
-      gate/rel/sink, `router_topk+situ`, ...).
+      gate/rel/sink, `router_topk+situ`, ...). Concretamente em `build_layer`:
+      `attn_q`, `attn_rel`, `attn_gate` e `attn_sink_proj` usam `inputs[0]`
+      (mesmo `qx`); `attn_k` + `attn_k_conv_proj` usam `inputs[1]`; `attn_v` +
+      `attn_v_conv_proj` usam `inputs[2]` — uma tabela de descritores no arena
+      (peso, rows, cols, qtype, row_bytes, out) num só dispatch corta 7 → 3
+      matvecs por execução de camada (~144 dispatches/token).
 - [ ] atenção tiled/flash-like para contexto longo (hoje `attn_rows` é O(n_keys)
       por linha×head; `build/profile-ops.rb` com prompt N=2048+ para medir).
 - [ ] reduzir as cópias host↔device por token (`bank`/`passout`/`hidden`) e

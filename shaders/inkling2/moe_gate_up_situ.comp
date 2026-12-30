@@ -3,13 +3,15 @@
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_clustered : require
 // Routed expert gate/up projection and SITU activation, one workgroup per
-// output row of n_ff. Decode (qx != 0 and one job per expert, p.stride == 1)
-// uses one workgroup per (row, job slot): p.order is the job's expert id and
-// the final reduction is a single subgroup-clustered sum (the old layout had
-// 8 barrier rounds per expert tile and 16 dispatches per layer). Batched rows
-// walk the experts' job lists, reading the weight chunks once per tile of up
-// to 8 jobs; qx == 0 keeps the scalar F32 fallback.
-layout(local_size_x=64) in;
+// output row of n_ff. One wave (32 threads) per workgroup: every reduction is
+// a single subgroupClusteredAdd over the whole workgroup, so there is no
+// shared memory and no barrier at all (the 64-thread version had 2 barriers per
+// expert tile and reached only ~50 GB/s of weight bandwidth). Decode (qx != 0
+// and one job per expert, p.stride == 1) runs one workgroup per (row, job
+// slot) with p.order holding the job's expert id; batched rows walk the
+// experts' job lists, reading the weight chunks once per tile of up to 8 jobs.
+// qx == 0 keeps the scalar F32 fallback.
+layout(local_size_x=32) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform P {
     uint weight, x, outv, n_ff, cols, qtype, row_bytes, expert_stride_bytes;
@@ -19,15 +21,13 @@ layout(push_constant) uniform P {
 #include "quant_blocks.glsl"
 #include "quant_int.glsl"
 // Named scalars instead of ag/au arrays: a local array the compiler keeps in
-// Function storage costs an order of magnitude (INKLING2.md lesson 17).
-#define GATE_ACC(t) if ((t) < nb) { ag##t += chunk_dot(cg, p.qx + (stok[(t)] * chunks + c) * 10u); }
-#define UP_ACC(t) if ((t) < nb) { au##t += chunk_dot(cu, p.qx + (stok[(t)] * chunks + c) * 10u); }
-#define GATE_WAVE(t) if ((t) < nb) { red[(t) * 2u + wave] = subgroupClusteredAdd(ag##t, 32); red[(8u + (t)) * 2u + wave] = subgroupClusteredAdd(au##t, 32); }
-shared float red[1024];
-shared uint stok[8];
+// Function storage costs an order of magnitude (INKLING2.md lesson 17/18).
+#define GATE_ACC(t) if ((t) < nb) { ag##t += chunk_dot(cg, p.qx + (tk##t * chunks + c) * 10u); }
+#define UP_ACC(t) if ((t) < nb) { au##t += chunk_dot(cu, p.qx + (tk##t * chunks + c) * 10u); }
+#define LOAD_TOK(t) if ((t) < nb) tk##t = w[p.order + e * p.stride + at + (t)] / p.n_used;
+#define SITU_ROW(t) if ((t) < nb) { float g_ = subgroupClusteredAdd(ag##t, 32); float u_ = subgroupClusteredAdd(au##t, 32); if (tid == 0u) { float act = beta * tanh(g_ / beta) / (1.0 + exp(-g_)); float upv = lb > 0.0 ? lb * tanh(u_ / lb) : u_; w[p.outv + w[p.order + e * p.stride + at + (t)] * p.n_ff + row] = floatBitsToUint(act * upv); } }
 void main() {
     uint tid = gl_LocalInvocationID.x;
-    uint lane = tid & 31u, wave = tid >> 5;
     uint elems = quant_block_elems(p.qtype);
     uint block_bytes = quant_block_bytes(p.qtype);
     uint blocks = p.cols / elems;
@@ -41,7 +41,7 @@ void main() {
         uint gate_row = p.weight * 4u + e * p.expert_stride_bytes + row * p.row_bytes;
         uint up_row = gate_row + p.n_ff * p.row_bytes;
         float gate = 0.0, up = 0.0;
-        for (uint c = tid; c < chunks; c += 64u) {
+        for (uint c = tid; c < chunks; c += 32u) {
             Chunk cg;
             load_chunk(p.qtype, gate_row, c, cg);
             gate += chunk_dot(cg, p.qx + c * 10u);
@@ -49,13 +49,9 @@ void main() {
             load_chunk(p.qtype, up_row, c, cu);
             up += chunk_dot(cu, p.qx + c * 10u);
         }
-        float gw = subgroupClusteredAdd(gate, 32);
-        float uw = subgroupClusteredAdd(up, 32);
-        if (lane == 0u) { red[wave] = gw; red[2u + wave] = uw; }
-        barrier();
+        float g = subgroupClusteredAdd(gate, 32);
+        float u = subgroupClusteredAdd(up, 32);
         if (tid == 0u) {
-            float g = red[0] + red[1];
-            float u = red[2] + red[3];
             float act = beta * tanh(g / beta) / (1.0 + exp(-g));
             float upv = lb > 0.0 ? lb * tanh(u / lb) : u;
             w[p.outv + job * p.n_ff + row] = floatBitsToUint(act * upv);
@@ -72,11 +68,12 @@ void main() {
         for (uint at = 0u; at < cnt; at += 8u) {
             uint nb = min(8u, cnt - at);
             if (p.qx != 0u) {
-                if (tid < nb) stok[tid] = w[p.order + e * p.stride + at + tid] / p.n_used;
-                barrier();
                 float ag0 = 0.0, ag1 = 0.0, ag2 = 0.0, ag3 = 0.0, ag4 = 0.0, ag5 = 0.0, ag6 = 0.0, ag7 = 0.0;
                 float au0 = 0.0, au1 = 0.0, au2 = 0.0, au3 = 0.0, au4 = 0.0, au5 = 0.0, au6 = 0.0, au7 = 0.0;
-                for (uint c = tid; c < chunks; c += 64u) {
+                uint tk0 = 0u, tk1 = 0u, tk2 = 0u, tk3 = 0u, tk4 = 0u, tk5 = 0u, tk6 = 0u, tk7 = 0u;
+                LOAD_TOK(0) LOAD_TOK(1) LOAD_TOK(2) LOAD_TOK(3)
+                LOAD_TOK(4) LOAD_TOK(5) LOAD_TOK(6) LOAD_TOK(7)
+                for (uint c = tid; c < chunks; c += 32u) {
                     {
                         Chunk cg;
                         load_chunk(p.qtype, gate_row, c, cg);
@@ -90,42 +87,25 @@ void main() {
                         UP_ACC(4) UP_ACC(5) UP_ACC(6) UP_ACC(7)
                     }
                 }
-                GATE_WAVE(0) GATE_WAVE(1) GATE_WAVE(2) GATE_WAVE(3)
-                GATE_WAVE(4) GATE_WAVE(5) GATE_WAVE(6) GATE_WAVE(7)
-                barrier();
-                if (tid == 0u) {
-                    for (uint t = 0u; t < nb; ++t) {
-                        uint job = w[p.order + e * p.stride + at + t];
-                        float gate = red[t * 2u] + red[t * 2u + 1u];
-                        float up = red[(8u + t) * 2u] + red[(8u + t) * 2u + 1u];
-                        float act = beta * tanh(gate / beta) / (1.0 + exp(-gate));
-                        float upv = lb > 0.0 ? lb * tanh(up / lb) : up;
-                        w[p.outv + job * p.n_ff + row] = floatBitsToUint(act * upv);
-                    }
-                }
-                barrier();
+                SITU_ROW(0) SITU_ROW(1) SITU_ROW(2) SITU_ROW(3)
+                SITU_ROW(4) SITU_ROW(5) SITU_ROW(6) SITU_ROW(7)
             } else {
                 for (uint t = 0u; t < nb; ++t) {
                     uint job = w[p.order + e * p.stride + at + t];
                     uint token = job / p.n_used;
                     float gate = 0.0, up = 0.0;
-                    for (uint b = tid; b < blocks; b += 64u) {
+                    for (uint b = tid; b < blocks; b += 32u) {
                         uint xb = p.x + token * p.cols + b * elems;
                         gate += scalar_block_dot(p.qtype, gate_row + b * block_bytes, b, xb);
                         up += scalar_block_dot(p.qtype, up_row + b * block_bytes, b, xb);
                     }
-                    float gw = subgroupClusteredAdd(gate, 32);
-                    float uw = subgroupClusteredAdd(up, 32);
-                    if (lane == 0u) { red[wave] = gw; red[2u + wave] = uw; }
-                    barrier();
+                    float g = subgroupClusteredAdd(gate, 32);
+                    float u = subgroupClusteredAdd(up, 32);
                     if (tid == 0u) {
-                        float g = red[0] + red[1];
-                        float u = red[2] + red[3];
                         float act = beta * tanh(g / beta) / (1.0 + exp(-g));
                         float upv = lb > 0.0 ? lb * tanh(u / lb) : u;
                         w[p.outv + job * p.n_ff + row] = floatBitsToUint(act * upv);
                     }
-                    barrier();
                 }
             }
         }

@@ -2,13 +2,15 @@
 #extension GL_EXT_integer_dot_product : require
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_clustered : require
-// Routed expert down projection, one workgroup per output row (rows). Decode
-// (qx != 0, p.stride == 1) uses one workgroup per (row, job slot) with p.order
-// holding the job's expert id and a single subgroup-clustered reduction.
-// Batched rows walk the experts' job lists (weight chunk decoded once per tile
-// of up to 16 jobs) and land as [job * rows + row]; moe_combine weights and
-// sums them per token. qx == 0 keeps the scalar F32 fallback.
-layout(local_size_x=64) in;
+// Routed expert down projection, one workgroup per output row (rows). One wave
+// (32 threads) per workgroup: reductions are single subgroupClusteredAdd calls
+// over the whole workgroup, so no shared memory and no barriers (see
+// moe_gate_up_situ). Decode (qx != 0, p.stride == 1) uses one workgroup per
+// (row, job slot) with p.order holding the job's expert id; batched rows walk
+// the experts' job lists (weight chunk decoded once per tile of up to 16 jobs)
+// and land as [job * rows + row]; moe_combine weights and sums them per token.
+// qx == 0 keeps the scalar F32 fallback.
+layout(local_size_x=32) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform P {
     uint weight, x, outv, rows, cols, qtype, row_bytes, expert_stride_bytes;
@@ -17,14 +19,12 @@ layout(push_constant) uniform P {
 #include "common.glsl"
 #include "quant_blocks.glsl"
 #include "quant_int.glsl"
-// Named scalars instead of an acc array (INKLING2.md lesson 17).
-#define DOWN_ACC(t) if ((t) < nb) a##t += chunk_dot(ch, p.qx + (sjob[(t)] * chunks + c) * 10u);
-#define DOWN_WAVE(t) if ((t) < nb) red[(t) * 2u + wave] = subgroupClusteredAdd(a##t, 32);
-shared float red[1024];
-shared uint sjob[16];
+// Named scalars instead of an acc array (INKLING2.md lesson 17/18).
+#define DOWN_ACC(t) if ((t) < nb) a##t += chunk_dot(ch, p.qx + (sj##t * chunks + c) * 10u);
+#define LOAD_JOB(t) if ((t) < nb) sj##t = w[p.order + e * p.stride + at + (t)];
+#define WRITE_ROW(t) if ((t) < nb) { float v_ = subgroupClusteredAdd(a##t, 32); if (tid == 0u) w[p.outv + sj##t * p.rows + row] = floatBitsToUint(v_); }
 void main() {
     uint tid = gl_LocalInvocationID.x;
-    uint lane = tid & 31u, wave = tid >> 5;
     uint elems = quant_block_elems(p.qtype);
     uint block_bytes = quant_block_bytes(p.qtype);
     uint blocks = p.cols / elems;
@@ -35,15 +35,13 @@ void main() {
         uint e = w[p.order + job];
         uint wr = p.weight * 4u + e * p.expert_stride_bytes + row * p.row_bytes;
         float acc = 0.0;
-        for (uint c = tid; c < chunks; c += 64u) {
+        for (uint c = tid; c < chunks; c += 32u) {
             Chunk ch;
             load_chunk(p.qtype, wr, c, ch);
             acc += chunk_dot(ch, p.qx + (job * chunks + c) * 10u);
         }
         float wsum = subgroupClusteredAdd(acc, 32);
-        if (lane == 0u) red[wave] = wsum;
-        barrier();
-        if (tid == 0u) w[p.outv + job * p.rows + row] = floatBitsToUint(red[0] + red[1]);
+        if (tid == 0u) w[p.outv + job * p.rows + row] = floatBitsToUint(wsum);
         return;
     }
     uint row = gl_WorkGroupID.x;
@@ -54,11 +52,13 @@ void main() {
         for (uint at = 0u; at < cnt; at += 16u) {
             uint nb = min(16u, cnt - at);
             if (p.qx != 0u) {
-                if (tid < nb) sjob[tid] = w[p.order + e * p.stride + at + tid];
-                barrier();
                 float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0, a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
                 float a8 = 0.0, a9 = 0.0, a10 = 0.0, a11 = 0.0, a12 = 0.0, a13 = 0.0, a14 = 0.0, a15 = 0.0;
-                for (uint c = tid; c < chunks; c += 64u) {
+                uint sj0 = 0u, sj1 = 0u, sj2 = 0u, sj3 = 0u, sj4 = 0u, sj5 = 0u, sj6 = 0u, sj7 = 0u;
+                uint sj8 = 0u, sj9 = 0u, sj10 = 0u, sj11 = 0u, sj12 = 0u, sj13 = 0u, sj14 = 0u, sj15 = 0u;
+                LOAD_JOB(0) LOAD_JOB(1) LOAD_JOB(2) LOAD_JOB(3) LOAD_JOB(4) LOAD_JOB(5) LOAD_JOB(6) LOAD_JOB(7)
+                LOAD_JOB(8) LOAD_JOB(9) LOAD_JOB(10) LOAD_JOB(11) LOAD_JOB(12) LOAD_JOB(13) LOAD_JOB(14) LOAD_JOB(15)
+                for (uint c = tid; c < chunks; c += 32u) {
                     Chunk ch;
                     load_chunk(p.qtype, wr, c, ch);
                     DOWN_ACC(0) DOWN_ACC(1) DOWN_ACC(2) DOWN_ACC(3)
@@ -66,29 +66,18 @@ void main() {
                     DOWN_ACC(8) DOWN_ACC(9) DOWN_ACC(10) DOWN_ACC(11)
                     DOWN_ACC(12) DOWN_ACC(13) DOWN_ACC(14) DOWN_ACC(15)
                 }
-                DOWN_WAVE(0) DOWN_WAVE(1) DOWN_WAVE(2) DOWN_WAVE(3)
-                DOWN_WAVE(4) DOWN_WAVE(5) DOWN_WAVE(6) DOWN_WAVE(7)
-                DOWN_WAVE(8) DOWN_WAVE(9) DOWN_WAVE(10) DOWN_WAVE(11)
-                DOWN_WAVE(12) DOWN_WAVE(13) DOWN_WAVE(14) DOWN_WAVE(15)
-                barrier();
-                if (tid == 0u) {
-                    for (uint t = 0u; t < nb; ++t) {
-                        uint job = w[p.order + e * p.stride + at + t];
-                        w[p.outv + job * p.rows + row] = floatBitsToUint(red[t * 2u] + red[t * 2u + 1u]);
-                    }
-                }
-                barrier();
+                WRITE_ROW(0) WRITE_ROW(1) WRITE_ROW(2) WRITE_ROW(3)
+                WRITE_ROW(4) WRITE_ROW(5) WRITE_ROW(6) WRITE_ROW(7)
+                WRITE_ROW(8) WRITE_ROW(9) WRITE_ROW(10) WRITE_ROW(11)
+                WRITE_ROW(12) WRITE_ROW(13) WRITE_ROW(14) WRITE_ROW(15)
             } else {
                 for (uint t = 0u; t < nb; ++t) {
                     uint job = w[p.order + e * p.stride + at + t];
                     float partial = 0.0;
-                    for (uint b = tid; b < blocks; b += 64u)
+                    for (uint b = tid; b < blocks; b += 32u)
                         partial += scalar_block_dot(p.qtype, wr + b * block_bytes, b, p.x + job * p.cols + b * elems);
                     float wsum = subgroupClusteredAdd(partial, 32);
-                    if (lane == 0u) red[wave] = wsum;
-                    barrier();
-                    if (tid == 0u) w[p.outv + job * p.rows + row] = floatBitsToUint(red[0] + red[1]);
-                    barrier();
+                    if (tid == 0u) w[p.outv + job * p.rows + row] = floatBitsToUint(wsum);
                 }
             }
         }
