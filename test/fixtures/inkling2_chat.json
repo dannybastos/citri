@@ -1,0 +1,795 @@
+[
+  {
+    "name": "simple_user_high",
+    "input": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "oi"
+        }
+      ],
+      "reasoning_effort": "high"
+    },
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>oi<|end_message|>"
+  },
+  {
+    "name": "default_effort_when_absent",
+    "input": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "oi"
+        }
+      ]
+    },
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>oi<|end_message|>"
+  },
+  {
+    "name": "system_then_user_none",
+    "input": {
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are helpful."
+        },
+        {
+          "role": "user",
+          "content": "oi"
+        }
+      ],
+      "reasoning_effort": "none"
+    },
+    "prompt": "<|message_system|><|content_text|>You are helpful.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>oi<|end_message|>"
+  },
+  {
+    "name": "system_only_emits_effort_at_end",
+    "input": {
+      "messages": [
+        {
+          "role": "system",
+          "content": "sys"
+        }
+      ],
+      "reasoning_effort": "medium"
+    },
+    "prompt": "<|message_system|><|content_text|>sys<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.7<|end_message|>"
+  },
+  {
+    "name": "empty_messages_emits_effort",
+    "input": {
+      "messages": [],
+      "reasoning_effort": "low"
+    },
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|>"
+  },
+  {
+    "name": "effort_minimal",
+    "input": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "x"
+        }
+      ],
+      "reasoning_effort": "minimal"
+    },
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.1<|end_message|><|message_user|><|content_text|>x<|end_message|>"
+  },
+  {
+    "name": "effort_low",
+    "input": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "x"
+        }
+      ],
+      "reasoning_effort": "low"
+    },
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|><|message_user|><|content_text|>x<|end_message|>"
+  },
+  {
+    "name": "effort_medium",
+    "input": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "x"
+        }
+      ],
+      "reasoning_effort": "medium"
+    },
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.7<|end_message|><|message_user|><|content_text|>x<|end_message|>"
+  },
+  {
+    "name": "effort_high",
+    "input": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "x"
+        }
+      ],
+      "reasoning_effort": "high"
+    },
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>x<|end_message|>"
+  },
+  {
+    "name": "effort_xhigh",
+    "input": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "x"
+        }
+      ],
+      "reasoning_effort": "xhigh"
+    },
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.99<|end_message|><|message_user|><|content_text|>x<|end_message|>"
+  },
+  {
+    "name": "effort_max",
+    "input": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "x"
+        }
+      ],
+      "reasoning_effort": "max"
+    },
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.99<|end_message|><|message_user|><|content_text|>x<|end_message|>"
+  },
+  {
+    "name": "effort_trimmed_name",
+    "input": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "x"
+        }
+      ],
+      "reasoning_effort": " low "
+    },
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|><|message_user|><|content_text|>x<|end_message|>"
+  },
+  {
+    "name": "effort_numeric_zero",
+    "input": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "x"
+        }
+      ],
+      "reasoning_effort": 0
+    },
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>x<|end_message|>"
+  },
+  {
+    "name": "effort_numeric_half",
+    "input": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "x"
+        }
+      ],
+      "reasoning_effort": 0.5
+    },
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.5<|end_message|><|message_user|><|content_text|>x<|end_message|>"
+  },
+  {
+    "name": "effort_numeric_alpha",
+    "input": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "x"
+        }
+      ],
+      "reasoning_effort": 0.95
+    },
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.95<|end_message|><|message_user|><|content_text|>x<|end_message|>"
+  },
+  {
+    "name": "effort_numeric_max",
+    "input": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "x"
+        }
+      ],
+      "reasoning_effort": 0.99
+    },
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.99<|end_message|><|message_user|><|content_text|>x<|end_message|>"
+  },
+  {
+    "name": "effort_invalid_name",
+    "input": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "x"
+        }
+      ],
+      "reasoning_effort": "bogus"
+    },
+    "error": "Unknown reasoning_effort: bogus"
+  },
+  {
+    "name": "effort_out_of_range_high",
+    "input": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "x"
+        }
+      ],
+      "reasoning_effort": 1.0
+    },
+    "error": "reasoning_effort must be in [0.0, 0.99]"
+  },
+  {
+    "name": "effort_out_of_range_low",
+    "input": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "x"
+        }
+      ],
+      "reasoning_effort": -0.1
+    },
+    "error": "reasoning_effort must be in [0.0, 0.99]"
+  },
+  {
+    "name": "tools_declare_defaults",
+    "input": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi"
+        }
+      ],
+      "tools": [
+        {
+          "name": "bare",
+          "description": null
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "full",
+            "description": "Busca <itens> & \"mais\" ç",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "query": {
+                  "type": "string",
+                  "description": "texto"
+                },
+                "limit": {
+                  "type": "number",
+                  "default": 1.0
+                },
+                "tiny": {
+                  "type": "number",
+                  "default": 0.00001
+                },
+                "big": {
+                  "type": "number",
+                  "default": 1e+16
+                },
+                "options": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "z",
+                      "a"
+                    ]
+                  }
+                }
+              },
+              "required": [
+                "query"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "prompt": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"\",\"name\":\"bare\",\"parameters\":{},\"type\":\"function\"},{\"description\":\"Busca <itens> & \\\"mais\\\" ç\",\"name\":\"full\",\"parameters\":{\"properties\":{\"big\":{\"default\":1e+16,\"type\":\"number\"},\"limit\":{\"default\":1.0,\"type\":\"number\"},\"options\":{\"items\":{\"required\":[\"z\",\"a\"],\"type\":\"object\"},\"type\":\"array\"},\"query\":{\"description\":\"texto\",\"type\":\"string\"},\"tiny\":{\"default\":1e-05,\"type\":\"number\"}},\"required\":[\"query\"],\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>hi<|end_message|>"
+  },
+  {
+    "name": "tools_declare_note_type",
+    "input": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "hi"
+        }
+      ],
+      "tools": [
+        {
+          "name": "t",
+          "type": "custom",
+          "parameters": {
+            "type": "object"
+          }
+        }
+      ]
+    },
+    "prompt": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"\",\"name\":\"t\",\"parameters\":{\"type\":\"object\"},\"type\":\"custom\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>hi<|end_message|>"
+  },
+  {
+    "name": "assistant_reasoning_and_text",
+    "input": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "q"
+        },
+        {
+          "role": "assistant",
+          "reasoning_content": "penso",
+          "content": "resposta"
+        },
+        {
+          "role": "user",
+          "content": "outra"
+        }
+      ],
+      "reasoning_effort": "high"
+    },
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>q<|end_message|><|message_model|><|content_thinking|>penso<|end_message|><|message_model|><|content_text|>resposta<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>outra<|end_message|>"
+  },
+  {
+    "name": "assistant_empty_content_no_tools",
+    "input": {
+      "messages": [
+        {
+          "role": "assistant",
+          "content": ""
+        }
+      ]
+    },
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_model|><|content_text|><|end_message|><|content_model_end_sampling|>"
+  },
+  {
+    "name": "assistant_reasoning_only",
+    "input": {
+      "messages": [
+        {
+          "role": "assistant",
+          "reasoning_content": "só penso"
+        }
+      ]
+    },
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_model|><|content_thinking|>só penso<|end_message|><|content_model_end_sampling|>"
+  },
+  {
+    "name": "user_empty_content",
+    "input": {
+      "messages": [
+        {
+          "role": "user",
+          "content": ""
+        }
+      ]
+    },
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|><|end_message|>"
+  },
+  {
+    "name": "assistant_tool_call",
+    "input": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "call"
+        },
+        {
+          "role": "assistant",
+          "reasoning_content": "preciso chamar",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "c1",
+              "type": "function",
+              "function": {
+                "name": "busca",
+                "arguments": {
+                  "z": 1,
+                  "a": {
+                    "z": "<&>",
+                    "é": 0.00001
+                  },
+                  "f": 1.0,
+                  "list": [
+                    true,
+                    null,
+                    "x"
+                  ]
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "busca",
+            "parameters": {
+              "type": "object"
+            }
+          }
+        }
+      ]
+    },
+    "prompt": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"\",\"name\":\"busca\",\"parameters\":{\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>call<|end_message|><|message_model|><|content_thinking|>preciso chamar<|end_message|><|message_model|>busca<|content_invoke_tool_json|>{\"name\":\"busca\",\"args\":{\"a\":{\"z\":\"<&>\",\"é\":1e-05},\"f\":1.0,\"list\":[true,null,\"x\"],\"z\":1}}<|end_message|><|content_model_end_sampling|>"
+  },
+  {
+    "name": "assistant_tool_call_missing_args",
+    "input": {
+      "messages": [
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "c9",
+              "type": "function",
+              "function": {
+                "name": "f"
+              }
+            }
+          ]
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "f"
+          }
+        }
+      ]
+    },
+    "prompt": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"\",\"name\":\"f\",\"parameters\":{},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_model|>f<|content_invoke_tool_json|>{\"name\":\"f\",\"args\":{}}<|end_message|><|content_model_end_sampling|>"
+  },
+  {
+    "name": "assistant_name_rendered",
+    "input": {
+      "messages": [
+        {
+          "role": "assistant",
+          "name": "bot",
+          "content": "oi"
+        }
+      ]
+    },
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_model|>bot<|content_text|>oi<|end_message|><|content_model_end_sampling|>"
+  },
+  {
+    "name": "assistant_name_mismatch_tool_call",
+    "input": {
+      "messages": [
+        {
+          "role": "assistant",
+          "name": "bot",
+          "tool_calls": [
+            {
+              "id": "c1",
+              "type": "function",
+              "function": {
+                "name": "f",
+                "arguments": {}
+              }
+            }
+          ]
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "f"
+          }
+        }
+      ]
+    },
+    "error": "does not match its tool call"
+  },
+  {
+    "name": "assistant_tool_call_bad_name",
+    "input": {
+      "messages": [
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "c1",
+              "type": "function",
+              "function": {
+                "name": 3,
+                "arguments": {}
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "error": "tool call function name must be a string"
+  },
+  {
+    "name": "assistant_tool_call_bad_args",
+    "input": {
+      "messages": [
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "c1",
+              "type": "function",
+              "function": {
+                "name": "f",
+                "arguments": [
+                  1,
+                  2
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "error": "tool call arguments must be an object"
+  },
+  {
+    "name": "tool_message_with_name",
+    "input": {
+      "messages": [
+        {
+          "role": "user",
+          "content": "q"
+        },
+        {
+          "role": "tool",
+          "name": "busca",
+          "content": "resultado"
+        }
+      ]
+    },
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>q<|end_message|><|message_tool|>busca<|content_text|>resultado<|end_message|>"
+  },
+  {
+    "name": "tool_message_with_tool_call_id",
+    "input": {
+      "messages": [
+        {
+          "role": "assistant",
+          "tool_calls": [
+            {
+              "id": "call_1",
+              "type": "function",
+              "function": {
+                "name": "busca",
+                "arguments": {}
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call_1",
+          "content": "ok"
+        }
+      ]
+    },
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_model|>busca<|content_invoke_tool_json|>{\"name\":\"busca\",\"args\":{}}<|end_message|><|content_model_end_sampling|><|message_tool|>busca<|content_text|>ok<|end_message|>"
+  },
+  {
+    "name": "tool_message_unknown_tool_call_id",
+    "input": {
+      "messages": [
+        {
+          "role": "tool",
+          "tool_call_id": "nope",
+          "content": "ok"
+        }
+      ]
+    },
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_tool|><|content_text|>ok<|end_message|>"
+  },
+  {
+    "name": "tool_message_empty_content",
+    "input": {
+      "messages": [
+        {
+          "role": "tool",
+          "name": "f",
+          "content": ""
+        }
+      ]
+    },
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_tool|>f<|content_text|><|end_message|>"
+  },
+  {
+    "name": "content_parts_user",
+    "input": {
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "a"
+            },
+            {
+              "type": "input_text",
+              "text": "b"
+            },
+            {
+              "type": "image_url",
+              "image_url": {
+                "url": "data:image/png;base64,AA=="
+              }
+            },
+            "string part",
+            {
+              "text": "no type"
+            }
+          ]
+        }
+      ]
+    },
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>a<|end_message|><|message_user|><|content_text|>b<|end_message|><|message_user|><|content_image|><|unused_200054|><|end_message|><|message_user|><|content_text|>string part<|end_message|><|message_user|><|content_text|>no type<|end_message|>"
+  },
+  {
+    "name": "content_parts_tool_image",
+    "input": {
+      "messages": [
+        {
+          "role": "tool",
+          "name": "f",
+          "content": [
+            {
+              "type": "image",
+              "image_url": {
+                "url": "x"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "prompt": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_tool|>f<|content_image|><|unused_200054|><|end_message|>"
+  },
+  {
+    "name": "content_parts_assistant_image",
+    "input": {
+      "messages": [
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "image_url",
+              "image_url": {
+                "url": "x"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "error": "Image content is only supported for user and tool messages"
+  },
+  {
+    "name": "content_parts_audio",
+    "input": {
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "input_audio"
+            }
+          ]
+        }
+      ]
+    },
+    "error": "Inkling 2 does not accept audio input"
+  },
+  {
+    "name": "content_parts_unknown",
+    "input": {
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "video"
+            }
+          ]
+        }
+      ]
+    },
+    "error": "Unsupported content part type: video"
+  },
+  {
+    "name": "unknown_role",
+    "input": {
+      "messages": [
+        {
+          "role": "bogus",
+          "content": "x"
+        }
+      ]
+    },
+    "error": "Unknown message role: bogus"
+  },
+  {
+    "name": "full_conversation",
+    "input": {
+      "messages": [
+        {
+          "role": "system",
+          "content": "sys"
+        },
+        {
+          "role": "user",
+          "content": "q1"
+        },
+        {
+          "role": "assistant",
+          "reasoning_content": "r1",
+          "content": "a1",
+          "tool_calls": [
+            {
+              "id": "c1",
+              "type": "function",
+              "function": {
+                "name": "f",
+                "arguments": {
+                  "x": "y"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "c1",
+          "content": "tool out"
+        },
+        {
+          "role": "assistant",
+          "reasoning_content": "r2",
+          "content": "final"
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "f",
+            "description": "d",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "x": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      ],
+      "reasoning_effort": "xhigh"
+    },
+    "prompt": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"d\",\"name\":\"f\",\"parameters\":{\"properties\":{\"x\":{\"type\":\"string\"}},\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>sys<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.99<|end_message|><|message_user|><|content_text|>q1<|end_message|><|message_model|><|content_thinking|>r1<|end_message|><|message_model|><|content_text|>a1<|end_message|><|message_model|>f<|content_invoke_tool_json|>{\"name\":\"f\",\"args\":{\"x\":\"y\"}}<|end_message|><|content_model_end_sampling|><|message_tool|>f<|content_text|>tool out<|end_message|><|message_model|><|content_thinking|>r2<|end_message|><|message_model|><|content_text|>final<|end_message|><|content_model_end_sampling|>"
+  }
+]

@@ -1,3 +1,4 @@
 /build/
 /*.gem
 /ext/citri/engine/qwen4/rx7900xtx/submodules.pin
+/ext/citri/engine/inkling2/rx7900xtx/submodules.pin

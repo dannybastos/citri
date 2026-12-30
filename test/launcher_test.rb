@@ -13,6 +13,14 @@ class LauncherTest < Minitest::Test
     assert_includes engine.valid_options.keys, '-m, --model SPEC'
   end
 
+  def test_inkling2_engine_loaded_from_model_engine_rb
+    engine = Citri::Launcher.load_engine('Inkling2')
+    assert_equal Citri::Engine::Inkling2, engine
+    assert_respond_to engine, :new
+    assert_includes engine.valid_options.keys, '-m, --model SPEC'
+    assert_equal Citri::Engine::Inkling2::RX7900XTX, Citri::Launcher.load_engine('Inkling2/RX7900XTX')
+  end
+
   def test_legacy_model_hardware_layout_still_loads
     Dir.mktmpdir do |dir|
       path = File.join(dir, 'citri', 'engine', 'legacy')

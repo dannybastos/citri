@@ -10,23 +10,35 @@ task :submodule do
   abort 'Initialize llama.cpp with git submodule update --init' unless File.file?("#{LLAMA_SRC}/CMakeLists.txt")
 end
 
-desc 'Build the Ruby extension with statically linked llama.cpp and ggml'
+ENGINE_EXTS = {
+  'ext/citri/engine/qwen4/rx7900xtx' => ['build/citri-native', 'citri_qwen4_rx7900xtx'],
+  'ext/citri/engine/inkling2/rx7900xtx' => ['build/citri-native-inkling2', 'citri_inkling2_rx7900xtx']
+}.freeze
+
+desc 'Build the Ruby extensions with statically linked llama.cpp and ggml'
 # GGML_NATIVE is explicit: gem install sets SOURCE_DATE_EPOCH, which turns it off.
 task native: :submodule do
   options = []
   %w[RUBY_HEADER_DIR RUBY_ARCH_HEADER_DIR].each do |key|
     options << "-D#{key}=#{ENV.fetch(key)}" if ENV.key?(key)
   end
-  sh 'cmake', '-S', 'ext/citri/engine/qwen4/rx7900xtx', '-B', NATIVE_BUILD, '-DCMAKE_BUILD_TYPE=Release', '-DGGML_NATIVE=ON',
-     "-DRUBY_HEADER_HINT=#{RbConfig::CONFIG.fetch('rubyhdrdir')}",
-     "-DRUBY_ARCH_HEADER_HINT=#{RbConfig::CONFIG.fetch('rubyarchhdrdir')}",
-     "-DRUBY_DLEXT=#{RbConfig::CONFIG.fetch('DLEXT')}", *options
-  sh 'cmake', '--build', NATIVE_BUILD, '--parallel', JOBS, '--target', 'citri_qwen4_rx7900xtx'
+  ENGINE_EXTS.each do |dir, (build, target)|
+    next unless File.file?("#{dir}/CMakeLists.txt")
+    sh 'cmake', '-S', dir, '-B', build, '-DCMAKE_BUILD_TYPE=Release', '-DGGML_NATIVE=ON',
+       "-DRUBY_HEADER_HINT=#{RbConfig::CONFIG.fetch('rubyhdrdir')}",
+       "-DRUBY_ARCH_HEADER_HINT=#{RbConfig::CONFIG.fetch('rubyarchhdrdir')}",
+       "-DRUBY_DLEXT=#{RbConfig::CONFIG.fetch('DLEXT')}", *options
+    sh 'cmake', '--build', build, '--parallel', JOBS, '--target', target
+  end
 end
 
 desc 'Compile Vulkan shaders and quantization tables'
 task shaders: :submodule do
-  sh 'make', '-f', 'ext/citri/engine/qwen4/rx7900xtx/shaders.mk', '-j', JOBS, 'all'
+  ENGINE_EXTS.each_key do |dir|
+    mk = "#{dir}/shaders.mk"
+    next unless File.file?(mk)
+    sh 'make', '-f', mk, '-j', JOBS, 'all'
+  end
 end
 
 desc 'Build Citri'
@@ -88,9 +100,7 @@ task test: :native do
   Dir['test/*_test.rb'].sort.each { |file| ruby file }
 end
 
-ENGINE_EXT = 'ext/citri/engine/qwen4/rx7900xtx'
-
-desc 'Build the gem; it pins the committed submodule commits, which gem install fetches'
+desc 'Build the gems; each pins the committed submodule commits, which gem install fetches'
 task :gem do
   pins = `git config -f .gitmodules --get-regexp '^submodule\\..*\\.path$'`.lines.map do |line|
     key, path = line.split
@@ -99,6 +109,8 @@ task :gem do
     abort "No commit pinned for #{path}" unless commit.match?(/\A\h{40}\z/)
     "#{path} #{url} #{commit}\n"
   end
-  File.write("#{ENGINE_EXT}/submodules.pin", pins.join)
-  sh 'gem', 'build', 'citri-qwen4-rx7900xtx.gemspec'
+  ENGINE_EXTS.each_key do |dir|
+    File.write("#{dir}/submodules.pin", pins.join) if File.directory?(dir)
+  end
+  Dir['citri-*.gemspec'].sort.each { |spec| sh 'gem', 'build', spec }
 end
