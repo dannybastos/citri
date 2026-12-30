@@ -104,6 +104,25 @@ Environment knobs:
 
 Hardware facts, measurements and the RDNA4 phase log are in [`rdna4-port-analysis.md`](rdna4-port-analysis.md) and [`R9700-PLAN.md`](R9700-PLAN.md); the 16 GiB RX 7800 XT plan is [`RX7800XT-PLAN.md`](RX7800XT-PLAN.md). Build with `rake compile`; it also emits `build/rdna4/` and `build/workspace/rdna4/`.
 
+### Serving on RDNA4 (Radeon AI PRO R9700)
+
+On the 32 GiB R9700 the operations launcher (`~/iaEngines/ops/citri-ops/serve-qwen4.sh`)
+runs the engine as a single sequence (`parallel = 1`, one slot) with an explicit
+**512K-token context** (`CTX=524288`, i.e. 1 × 512K), DFlash2 width 4 and
+`CITRON_PREFILL_BATCH=256`, leaving headroom for the desktop. `CTX=auto` falls back
+to the engine's automatic 262,144-token sizing; `CTX=1048576` also fits with the
+drafter (about 26 GiB), but 512K is the default operational window. The engine has
+no multi-slot support yet: `parallel` is fixed at 1 and `/slots` exposes one slot.
+
+### Vulkan queue selection
+
+When the device exposes a compute-only queue family (no `VK_QUEUE_GRAPHICS_BIT`),
+the engine uses it for inference, falling back to a graphics-capable compute family
+only if none exists. On RADV this places inference on the dedicated compute rings
+instead of the graphics queue shared with the desktop compositor, avoiding desktop
+stutter while prompt processing or decoding. Sparse binding is preserved when the
+device needs it for the K/V regions.
+
 ## Frequently Asked Questions
 
 ### Any plan to support other models or video cards?
