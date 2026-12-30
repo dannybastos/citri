@@ -1,0 +1,72 @@
+#version 460
+layout(local_size_x=64) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform P {
+    uint s0, s1, s2, s3, s4, n_states, query, n_queries, outv, eps_bits, n_embd;
+} p;
+#include "common.glsl"
+
+uint state_offset(uint i) {
+    if (i == 0u) return p.s0;
+    if (i == 1u) return p.s1;
+    if (i == 2u) return p.s2;
+    if (i == 3u) return p.s3;
+    return p.s4;
+}
+
+shared float red_ss[5 * 64];
+shared float red_dot[5 * 64];
+shared float norm_scale[5];
+shared float weights[5];
+
+void main() {
+    uint q = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint n = p.n_embd;
+    for (uint i = 0u; i < p.n_states; ++i) {
+        uint so = state_offset(i);
+        uint qo = p.query + q * n;
+        float ss = 0.0;
+        float dot = 0.0;
+        for (uint d = tid; d < n; d += 64u) {
+            float sv = f32_at(so + d);
+            float qv = f32_at(qo + d);
+            ss += sv * sv;
+            dot += sv * qv;
+        }
+        red_ss[i * 64u + tid] = ss;
+        red_dot[i * 64u + tid] = dot;
+    }
+    barrier();
+    if (tid == 0u) {
+        float scores[5];
+        float best = -3.4e38;
+        for (uint i = 0u; i < p.n_states; ++i) {
+            float ss = 0.0;
+            float dot = 0.0;
+            for (uint t = 0u; t < 64u; ++t) {
+                ss += red_ss[i * 64u + t];
+                dot += red_dot[i * 64u + t];
+            }
+            float scale = 1.0 / sqrt(ss / float(n) + uintBitsToFloat(p.eps_bits));
+            norm_scale[i] = scale;
+            float score = dot * scale * (1.0 / sqrt(float(n)));
+            scores[i] = score;
+            if (score > best) best = score;
+        }
+        float total = 0.0;
+        for (uint i = 0u; i < p.n_states; ++i) {
+            weights[i] = exp(scores[i] - best);
+            total += weights[i];
+        }
+        for (uint i = 0u; i < p.n_states; ++i) weights[i] /= total;
+    }
+    barrier();
+    uint obase = p.outv + q * n;
+    for (uint d = tid; d < n; d += 64u) {
+        float outv = 0.0;
+        for (uint i = 0u; i < p.n_states; ++i)
+            outv += weights[i] * norm_scale[i] * f32_at(state_offset(i) + d);
+        w[obase + d] = floatBitsToUint(outv);
+    }
+}

@@ -1,0 +1,16 @@
+#version 460
+layout(local_size_x=64) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform P {
+    uint weight, x, outv, rows, cols;
+} p;
+#include "common.glsl"
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= p.rows) return;
+    float sum = 0.0;
+    uint wb = p.weight + row * p.cols;
+    for (uint k = 0u; k < p.cols; ++k)
+        sum += f32_at(wb + k) * f32_at(p.x + k);
+    w[p.outv + row] = floatBitsToUint(sum);
+}

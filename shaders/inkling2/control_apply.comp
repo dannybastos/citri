@@ -1,0 +1,16 @@
+#version 460
+layout(local_size_x=64) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform P {
+    uint cur, msg, gain, forget, outv, n;
+} p;
+#include "common.glsl"
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.n) return;
+    float cur = f32_at(p.cur + i);
+    float msg = f32_at(p.msg + i);
+    float gain = tanh(f32_at(p.gain + i));
+    float forget = tanh(f32_at(p.forget + i));
+    w[p.outv + i] = floatBitsToUint(cur - forget * cur + gain * msg);
+}

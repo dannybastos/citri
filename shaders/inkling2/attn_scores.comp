@@ -1,0 +1,36 @@
+#version 460
+layout(local_size_x=64) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform P {
+    uint q, rcur, rel_bias, sinks, kv_base, pos, ring_size, n_head, n_head_kv, head_dim;
+    uint extent, n_rel, scratch, cap;
+} p;
+#include "common.glsl"
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    uint total = p.n_head * p.cap;
+    if (id >= total) return;
+    uint h = id / p.cap;
+    uint j = id % p.cap;
+    uint pos = w[p.pos];
+    uint n_keys = p.ring_size > 0u ? min(pos + 1u, p.ring_size) : (pos + 1u);
+    if (j >= n_keys) return;
+    uint start = pos + 1u - n_keys;
+    uint keypos = start + j;
+    uint distance = pos - keypos;
+    uint idx = p.ring_size > 0u ? keypos % p.ring_size : keypos;
+    uint kvh = h / (p.n_head / p.n_head_kv);
+    uint kbase = p.kv_base + idx * 2048u + kvh * p.head_dim;
+    float dot = 0.0;
+    for (uint d = 0u; d < p.head_dim; ++d)
+        dot += f32_at(p.q + h * p.head_dim + d) * f32_at(kbase + d);
+    float score = dot * 0.08838834764831845; // 1 / sqrt(128)
+    if (distance < p.extent) {
+        float rb = 0.0;
+        for (uint r = 0u; r < p.n_rel; ++r)
+            rb += f32_at(p.rel_bias + distance * p.n_rel + r) * f32_at(p.rcur + h * p.n_rel + r);
+        score += rb;
+    }
+    score -= f32_at(p.sinks + h);
+    w[p.scratch + h * p.cap + j] = floatBitsToUint(score);
+}

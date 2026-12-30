@@ -1,0 +1,41 @@
+#version 460
+layout(local_size_x=64) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform P {
+    uint logits, bias, out_ids, out_weights, n_experts, n_used, scale_bits, eps_bits;
+} p;
+#include "common.glsl"
+void main() {
+    if (gl_GlobalInvocationID.x != 0u) return;
+    float probs[256];
+    float sel[256];
+    bool used[256];
+    for (uint i = 0u; i < p.n_experts; ++i) {
+        float l = f32_at(p.logits + i);
+        float pr = 1.0 / (1.0 + exp(-l));
+        probs[i] = pr;
+        sel[i] = p.bias != 0u ? pr + f32_at(p.bias + i) : pr;
+        used[i] = false;
+    }
+    float sum = 0.0;
+    for (uint k = 0u; k < p.n_used; ++k) {
+        uint best = 0u;
+        float bv = -3.4e38;
+        bool found = false;
+        for (uint i = 0u; i < p.n_experts; ++i) {
+            if (!used[i] && (!found || sel[i] > bv)) {
+                best = i; bv = sel[i]; found = true;
+            }
+        }
+        used[best] = true;
+        w[p.out_ids + k] = best;
+        w[p.out_weights + k] = floatBitsToUint(probs[best]);
+        sum += probs[best];
+    }
+    float denom = sum + uintBitsToFloat(p.eps_bits);
+    float scale = uintBitsToFloat(p.scale_bits);
+    for (uint k = 0u; k < p.n_used; ++k) {
+        float wv = uintBitsToFloat(w[p.out_weights + k]);
+        w[p.out_weights + k] = floatBitsToUint(wv / denom * scale);
+    }
+}

@@ -1,0 +1,18 @@
+#version 460
+layout(local_size_x=64) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform P {
+    uint kv_base, kvec, vvec, pos, ring_size, dim;
+} p;
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    if (id >= 2u * p.dim) return;
+    uint pos = w[p.pos];
+    uint idx = p.ring_size > 0u ? pos % p.ring_size : pos;
+    uint base = p.kv_base + idx * 2u * p.dim;
+    if (id < p.dim) {
+        w[base + id] = w[p.kvec + id];
+    } else {
+        w[base + id] = w[p.vvec + id - p.dim];
+    }
+}

@@ -1,0 +1,63 @@
+#version 460
+layout(local_size_x=64) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform P {
+    uint weight, x, outv, rows, cols, qtype, row_bytes, expert_stride_bytes;
+    uint expert, scale_bits, accum, expert_ids_off, scale_off;
+} p;
+#include "common.glsl"
+
+// IQ4_NL lookup table, signed bytes packed little-endian.
+int iq4_value(uint nibble) {
+    const uvec4 lut = uvec4(0xbfad9881u, 0xf6eaddcfu, 0x26190d01u, 0x71594535u);
+    uint b = (lut[nibble >> 2] >> (8u * (nibble & 3u))) & 0xffu;
+    return int(b) > 127 ? int(b) - 256 : int(b);
+}
+
+float q8_0_dot(uint row_start, uint cols) {
+    float sum = 0.0;
+    uint blocks = cols / 32u;
+    for (uint b = 0u; b < blocks; ++b) {
+        uint off = row_start + b * 34u;
+        float d = half_at(off + 0u);
+        uint xbase = p.x + b * 32u;
+        for (uint i = 0u; i < 32u; ++i) {
+            int q = int(byte_at(off + 2u + i));
+            if (q > 127) q -= 256;
+            sum += d * float(q) * f32_at(xbase + i);
+        }
+    }
+    return sum;
+}
+
+float iq4_nl_dot(uint row_start, uint cols) {
+    float sum = 0.0;
+    uint blocks = cols / 32u;
+    for (uint b = 0u; b < blocks; ++b) {
+        uint off = row_start + b * 18u;
+        float d = half_at(off + 0u);
+        uint xbase = p.x + b * 32u;
+        for (uint i = 0u; i < 16u; ++i) {
+            uint qs = byte_at(off + 2u + i);
+            sum += d * float(iq4_value(qs & 15u)) * f32_at(xbase + i);
+            sum += d * float(iq4_value(qs >> 4)) * f32_at(xbase + 16u + i);
+        }
+    }
+    return sum;
+}
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= p.rows) return;
+    uint expert = p.expert_ids_off != 0u ? w[p.expert_ids_off + p.expert] : p.expert;
+    uint byte_base = p.weight * 4u + expert * p.expert_stride_bytes;
+    uint row_start = byte_base + row * p.row_bytes;
+    float sum;
+    if (p.qtype == 8u) sum = q8_0_dot(row_start, p.cols);
+    else if (p.qtype == 20u) sum = iq4_nl_dot(row_start, p.cols);
+    else sum = 0.0;
+    float scale = p.scale_off != 0u ? f32_at(p.scale_off + p.expert) : uintBitsToFloat(p.scale_bits);
+    float value = sum * scale;
+    if (p.accum != 0u) value += f32_at(p.outv + row);
+    w[p.outv + row] = floatBitsToUint(value);
+}

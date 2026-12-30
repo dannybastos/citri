@@ -1,0 +1,31 @@
+#version 460
+layout(local_size_x=64) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform P {
+    uint x, outv, weight, n, eps_bits;
+} p;
+#include "common.glsl"
+shared float red[64];
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = p.x + row * p.n;
+    float sum = 0.0;
+    for (uint j = tid; j < p.n; j += 64u) {
+        float v = f32_at(base + j);
+        sum += v * v;
+    }
+    red[tid] = sum;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) red[tid] += red[tid + s];
+        barrier();
+    }
+    float inv = 1.0 / sqrt(red[0] / float(p.n) + uintBitsToFloat(p.eps_bits));
+    uint obase = p.outv + row * p.n;
+    for (uint j = tid; j < p.n; j += 64u) {
+        float v = f32_at(base + j) * inv;
+        if (p.weight != 0u) v *= f32_at(p.weight + j);
+        w[obase + j] = floatBitsToUint(v);
+    }
+}

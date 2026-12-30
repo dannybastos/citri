@@ -78,9 +78,13 @@ class Citri::Engine::Inkling2::RX7900XTX
 
     def slot_count = slot_physical_layers.size
 
-    def swa_slot?(slot)
-      pattern = sliding_window_pattern[slot_physical_layers.fetch(slot)]
+    def swa_physical?(layer)
+      pattern = sliding_window_pattern.fetch(layer)
       pattern == true || pattern == 1
+    end
+
+    def swa_slot?(slot)
+      swa_physical?(slot_physical_layers.fetch(slot))
     end
 
     def global_slots = (0...slot_count).reject { |slot| swa_slot?(slot) }

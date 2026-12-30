@@ -1,0 +1,13 @@
+#version 460
+layout(local_size_x=64) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform P {
+    uint x, outv, n, cap_bits;
+} p;
+#include "common.glsl"
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.n) return;
+    float cap = uintBitsToFloat(p.cap_bits);
+    w[p.outv + i] = floatBitsToUint(cap * tanh(f32_at(p.x + i) / cap));
+}
