@@ -64,14 +64,15 @@ class Citri::Engine::Inkling2::RX7900XTX
     @reasoning = parse_reasoning(reasoning)
     model_path = Models.resolve(model)
     @model = Model.new(model_path)
-    @context_size = MemoryBudget.resolve(@model, requested_context, gpu_index: gpu_index)
+    @prefill_batch = MemoryBudget.prefill_batch
+    @context_size = MemoryBudget.resolve(@model, requested_context, gpu_index: gpu_index, batch: @prefill_batch)
     @defaults = Sampling.new(reasoning: @reasoning, defaults: @model.sampling_defaults, **@sampling_options)
     @model_id = model_id || @model.name || File.basename(model_path, '.gguf')
     @vocab = Vocab.open(model_path)
     @specials = Vocab.specials(@vocab)
     @special_ids = @specials.to_h { |id, text, _| [text, id] }
     @cache = PromptCache.new(@model, @vocab, @context_size, special_ids: @special_ids, gpu_index: gpu_index,
-                             sessions: sessions, ram_mib: budget, storage: storage)
+                             sessions: sessions, ram_mib: budget, storage: storage, prefill_batch: @prefill_batch)
   end
 
   def properties

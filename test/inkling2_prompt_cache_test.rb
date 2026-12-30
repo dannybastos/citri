@@ -27,6 +27,14 @@ class Inkling2PromptCacheTest < Minitest::Test
       "\0" * 4
     end
 
+    # The fake has no batch schedules: one row at a time.
+    def prefill(ids, pos)
+      ids.each_with_index do |id, i|
+        decode_token(id, pos + i)
+        yield(pos + i, 1) if block_given?
+      end
+    end
+
     def snapshot_state = @conv.map { |state| state.pack('L2') }
 
     def restore_state(parts)
@@ -111,8 +119,8 @@ class Inkling2PromptCacheTest < Minitest::Test
     assert_equal FakeGraph::SLOTS * 4 * 7, target.kv_bytes(7)
     chunks = []
     target.prefill([1, 2, 3]) { |first, n| chunks << [first, n] }
-    assert_equal [[0, 3]], chunks
-    assert_equal [[1, 2, 3], [0, 3]], [target.tokens, chunks.first]
+    assert_equal [[0, 1], [1, 1], [2, 1]], chunks
+    assert_equal [1, 2, 3], target.tokens
     assert_equal [[2, 3]] * FakeGraph::SLOTS, graph.conv
     parts, meta = target.snapshot
     assert_equal graph.state_bytes, parts.sum(&:bytesize)

@@ -1,0 +1,70 @@
+#version 460
+#extension GL_EXT_integer_dot_product : require
+// Batched routed expert gate/up projection and SITU activation: one workgroup
+// per output row (n_ff), walking the experts' job lists. For each expert the
+// weight rows are read once per tile of its jobs; act is written as
+// [job * n_ff + row].
+layout(local_size_x=64) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform P {
+    uint weight, x, outv, n_ff, cols, qtype, row_bytes, expert_stride_bytes;
+    uint order, counts, tables, beta_bits, lb_bits, stride, n_used, qx;
+} p;
+#include "common.glsl"
+#include "quant_blocks.glsl"
+shared float red[1024];
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint elems = quant_block_elems(p.qtype);
+    uint block_bytes = quant_block_bytes(p.qtype);
+    uint blocks = p.cols / elems;
+    float beta = uintBitsToFloat(p.beta_bits);
+    float lb = uintBitsToFloat(p.lb_bits);
+    for (uint e = 0u; e < 128u; ++e) {
+        uint cnt = w[p.counts + e];
+        if (cnt == 0u) continue;
+        uint byte_base = p.weight * 4u + e * p.expert_stride_bytes;
+        uint gate_row = byte_base + row * p.row_bytes;
+        uint up_row = gate_row + p.n_ff * p.row_bytes;
+        for (uint at = 0u; at < cnt; at += 8u) {
+            uint nb = min(8u, cnt - at);
+            float ag[8];
+            float au[8];
+            for (uint t = 0u; t < 8u; ++t) { ag[t] = 0.0; au[t] = 0.0; }
+            for (uint b = tid; b < blocks; b += 64u) {
+                uint gb = gate_row + b * block_bytes;
+                uint ub = up_row + b * block_bytes;
+                for (uint t = 0u; t < nb; ++t) {
+                    uint job = w[p.order + e * p.stride + at + t];
+                    uint token = job / p.n_used;
+                    uint qbase = p.qx != 0u ? p.qx + (token * blocks + b) * 9u : 0u;
+                    uint xb = p.x + token * p.cols + b * elems;
+                    ag[t] += block_dot_at(p.qtype, gb, b, xb, qbase);
+                    au[t] += block_dot_at(p.qtype, ub, b, xb, qbase);
+                }
+            }
+            for (uint t = 0u; t < nb; ++t) { red[t * 64u + tid] = ag[t]; red[(8u + t) * 64u + tid] = au[t]; }
+            barrier();
+            for (uint s = 32u; s > 0u; s >>= 1u) {
+                if (tid < s)
+                    for (uint t = 0u; t < nb; ++t) {
+                        red[t * 64u + tid] += red[t * 64u + tid + s];
+                        red[(8u + t) * 64u + tid] += red[(8u + t) * 64u + tid + s];
+                    }
+                barrier();
+            }
+            if (tid == 0u) {
+                for (uint t = 0u; t < nb; ++t) {
+                    uint job = w[p.order + e * p.stride + at + t];
+                    float gate = red[t * 64u];
+                    float up = red[(8u + t) * 64u];
+                    float act = beta * tanh(gate / beta) / (1.0 + exp(-gate));
+                    float upv = lb > 0.0 ? lb * tanh(up / lb) : up;
+                    w[p.outv + job * p.n_ff + row] = floatBitsToUint(act * upv);
+                }
+            }
+            barrier();
+        }
+    }
+}

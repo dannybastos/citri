@@ -1,15 +1,20 @@
 #version 460
+// SITU activation over rows of 2 * n_ff (gate, up) reading and writing
+// row-major [rows * n_ff] outputs.
 layout(local_size_x=64) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform P {
-    uint gate_up, outv, n_ff, beta_bits, lb_bits;
+    uint gate_up, outv, n_ff, beta_bits, lb_bits, rows;
 } p;
 #include "common.glsl"
 void main() {
     uint i = gl_GlobalInvocationID.x;
-    if (i >= p.n_ff) return;
-    float gate = f32_at(p.gate_up + i);
-    float up = f32_at(p.gate_up + p.n_ff + i);
+    if (i >= p.rows * p.n_ff) return;
+    uint r = i / p.n_ff;
+    uint ch = i % p.n_ff;
+    uint base = p.gate_up + r * 2u * p.n_ff;
+    float gate = f32_at(base + ch);
+    float up = f32_at(base + p.n_ff + ch);
     float beta = uintBitsToFloat(p.beta_bits);
     float lb = uintBitsToFloat(p.lb_bits);
     float act = beta * tanh(gate / beta) / (1.0 + exp(-gate));

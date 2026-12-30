@@ -32,10 +32,12 @@ class Citri::Engine::Qwen4::RX7900XTX
         of(Kind::COMMIT, rows)
       end
 
+      # The verifier's schedule space stays 13 widths (up to 4096 rows) even
+      # though the C table is wider for the Inkling2 engine's loop passes.
       def self.exponent(rows)
         n = rows.bit_length - 1
-        unless rows.positive? && rows == 1 << n && n < SUBTYPES
-          raise ArgumentError, "expected a power of two up to #{1 << (SUBTYPES-1)} rows, not #{rows}"
+        unless rows.positive? && rows == 1 << n && n < 13
+          raise ArgumentError, "expected a power of two up to #{1 << 12} rows, not #{rows}"
         end
         n
       end

@@ -1,23 +1,49 @@
 #version 460
+// One workgroup per output row; batch > 1 reads F32 activation rows at
+// x + r * cols and writes out + r * rows.
 layout(local_size_x=64) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform P {
-    uint weight, x, outv, rows, cols;
+    uint weight, x, outv, rows, cols, batch;
 } p;
 #include "common.glsl"
-shared float red[64];
+shared float red[1024];
 void main() {
     uint row = gl_WorkGroupID.x;
     uint tid = gl_LocalInvocationID.x;
-    float sum = 0.0;
     uint wb = p.weight + row * p.cols;
-    for (uint k = tid; k < p.cols; k += 64u)
-        sum += f32_at(wb + k) * f32_at(p.x + k);
-    red[tid] = sum;
-    barrier();
-    for (uint s = 32u; s > 0u; s >>= 1u) {
-        if (tid < s) red[tid] += red[tid + s];
+    if (p.batch == 1u) {
+        float sum = 0.0;
+        for (uint k = tid; k < p.cols; k += 64u)
+            sum += f32_at(wb + k) * f32_at(p.x + k);
+        red[tid] = sum;
+        barrier();
+        for (uint s = 32u; s > 0u; s >>= 1u) {
+            if (tid < s) red[tid] += red[tid + s];
+            barrier();
+        }
+        if (tid == 0u) w[p.outv + row] = floatBitsToUint(red[0]);
+        return;
+    }
+    for (uint base = 0u; base < p.batch; base += 16u) {
+        uint nb = min(16u, p.batch - base);
+        float acc[16];
+        for (uint t = 0u; t < 16u; ++t) acc[t] = 0.0;
+        for (uint k = tid; k < p.cols; k += 64u) {
+            float wv = f32_at(wb + k);
+            for (uint t = 0u; t < nb; ++t)
+                acc[t] += wv * f32_at(p.x + (base + t) * p.cols + k);
+        }
+        for (uint t = 0u; t < nb; ++t) red[t * 64u + tid] = acc[t];
+        barrier();
+        for (uint s = 32u; s > 0u; s >>= 1u) {
+            if (tid < s)
+                for (uint t = 0u; t < nb; ++t) red[t * 64u + tid] += red[t * 64u + tid + s];
+            barrier();
+        }
+        if (tid == 0u)
+            for (uint t = 0u; t < nb; ++t)
+                w[p.outv + (base + t) * p.rows + row] = floatBitsToUint(red[t * 64u]);
         barrier();
     }
-    if (tid == 0u) w[p.outv + row] = floatBitsToUint(red[0]);
 }

@@ -1,0 +1,19 @@
+#version 460
+// Groups the batch's routed jobs by expert: one thread per expert (128)
+// scans the n_jobs = rows * 8 (row * 8 + slot) ids and lists the matching
+// jobs in order, at order[e * stride + ...], writing counts[e].
+layout(local_size_x=128) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform P { uint ids, counts, order, n_jobs, stride; } p;
+#include "common.glsl"
+void main() {
+    uint e = gl_LocalInvocationID.x;
+    uint cnt = 0u;
+    for (uint j = 0u; j < p.n_jobs; ++j) {
+        if (w[p.ids + j] == e) {
+            w[p.order + e * p.stride + cnt] = j;
+            ++cnt;
+        }
+    }
+    w[p.counts + e] = cnt;
+}

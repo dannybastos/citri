@@ -1,0 +1,18 @@
+#version 460
+// Full-row F32 matmul for many output rows: one thread per row, batch rows of
+// x read at x + r * cols, out written at outv + r * rows.
+layout(local_size_x=64) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform P { uint weight, x, outv, rows, cols, batch; } p;
+#include "common.glsl"
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= p.rows) return;
+    uint wb = p.weight + row * p.cols;
+    for (uint r = 0u; r < p.batch; ++r) {
+        float sum = 0.0;
+        uint xb = p.x + r * p.cols;
+        for (uint k = 0u; k < p.cols; ++k) sum += f32_at(wb + k) * f32_at(xb + k);
+        w[p.outv + r * p.rows + row] = floatBitsToUint(sum);
+    }
+}

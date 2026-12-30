@@ -177,12 +177,17 @@ global K/V and the conv/sliding-window state of their checkpoints, and
 the 40 sliding-window K/V rings and the short-conv history (163.7 MiB), so `--cache-size`
 bounds how many are kept (default 4096 MiB).
 
-Current limitations (before the batched-prefill/optimized-kernel/DSpark/vision phases):
-decode is still scalar (about 16–19 tok/s on the R9700) with per-token prefill
-(~19–29 tok/s) and no batched prefill or cooperative-matrix kernels yet; DSpark
-speculative decoding, vision (`--mmproj`) and quantized KV for 1M-token contexts on the
-R9700 are planned for the next phase. The phases and their checklists are tracked in
-[INKLING2.md](INKLING2.md).
+Prefill runs in power-of-two batches of up to 128 tokens (the `CITRON_PREFILL_BATCH`
+environment cap), with multi-row matvec, attention and grouped-MoE kernels, device-side
+links between the layer groups and one submission per chain: about 50 tok/s on the R9700
+against 23 tok/s for the token-at-a-time path on the IQ3_S build. Because the scalar
+dequantization is currently repeated per row of a tile for the quant types other than
+Q8_0/IQ4_NL, the remaining speedup depends on the optimized-kernel phase.
+
+Current limitations: decode and prefill kernels are still scalar (no cooperative-matrix
+kernels yet); DSpark speculative decoding, vision (`--mmproj`) and quantized KV for
+1M-token contexts on the R9700 are planned for the next phase. The phases and their
+checklists are tracked in [INKLING2.md](INKLING2.md).
 
 ## Frequently Asked Questions
 

@@ -1,0 +1,52 @@
+#version 460
+#extension GL_EXT_integer_dot_product : require
+// Batched routed expert down projection: one workgroup per output row (rows),
+// walking the experts' job lists. The jobs land as [job * rows + row];
+// moe_combine weights and sums them per token.
+layout(local_size_x=64) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform P {
+    uint weight, x, outv, rows, cols, qtype, row_bytes, expert_stride_bytes;
+    uint order, counts, tables, stride, qx;
+} p;
+#include "common.glsl"
+#include "quant_blocks.glsl"
+shared float red[1024];
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint elems = quant_block_elems(p.qtype);
+    uint block_bytes = quant_block_bytes(p.qtype);
+    uint blocks = p.cols / elems;
+    for (uint e = 0u; e < 128u; ++e) {
+        uint cnt = w[p.counts + e];
+        if (cnt == 0u) continue;
+        uint wr = p.weight * 4u + e * p.expert_stride_bytes + row * p.row_bytes;
+        for (uint at = 0u; at < cnt; at += 16u) {
+            uint nb = min(16u, cnt - at);
+            float acc[16];
+            for (uint t = 0u; t < 16u; ++t) acc[t] = 0.0;
+            for (uint b = tid; b < blocks; b += 64u) {
+                uint wb = wr + b * block_bytes;
+                for (uint t = 0u; t < nb; ++t) {
+                    uint job = w[p.order + e * p.stride + at + t];
+                    uint qbase = p.qx != 0u ? p.qx + (job * blocks + b) * 9u : 0u;
+                    acc[t] += block_dot_at(p.qtype, wb, b, p.x + job * p.cols + b * elems, qbase);
+                }
+            }
+            for (uint t = 0u; t < nb; ++t) red[t * 64u + tid] = acc[t];
+            barrier();
+            for (uint s = 32u; s > 0u; s >>= 1u) {
+                if (tid < s) for (uint t = 0u; t < nb; ++t) red[t * 64u + tid] += red[t * 64u + tid + s];
+                barrier();
+            }
+            if (tid == 0u) {
+                for (uint t = 0u; t < nb; ++t) {
+                    uint job = w[p.order + e * p.stride + at + t];
+                    w[p.outv + job * p.rows + row] = floatBitsToUint(red[t * 64u]);
+                }
+            }
+            barrier();
+        }
+    }
+}

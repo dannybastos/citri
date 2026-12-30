@@ -41,8 +41,9 @@ class Citri::Engine::Qwen4::RX7900XTX
     end
 
     def initialize(*args, candidates: 0, langfix: false, sampling: nil, batch: 1, checkpoints: true, prompt_cache_layer: nil, split_ffn: ENV.key?('CITRI_SPLIT_FFN'), **kwargs)
-      # Each batch is a prefill mode: 2^n rows, n from 0 to Compute::SUBTYPES-1.
-      largest = 1 << (Compute::SUBTYPES-1)
+      # Each batch is a prefill mode: 2^n rows, n from 0 to 12 (the C schedule
+      # table is wider for the Inkling2 loop passes).
+      largest = 1 << 12
       unless batch.is_a?(Integer) && batch.between?(1,largest) && (batch & (batch-1)).zero?
         raise ArgumentError, "batch must be a power of two from 1 to #{largest}, not #{batch}"
       end

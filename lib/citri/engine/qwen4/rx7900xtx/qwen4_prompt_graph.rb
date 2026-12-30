@@ -82,7 +82,7 @@ class Citri::Engine::Qwen4::RX7900XTX
     # Tail schedules: the powers of two below the batch, so that any remainder
     # takes each at most once, whatever the prompt; one row is decode.
     def self.tail_modes(batch)
-      (1..Compute::SUBTYPES-1).map { |n| 1 << n }.select { |width| width < batch }.reverse.map { |width| [width,Compute::Mode.prefill(width)] }
+      (1..12).map { |n| 1 << n }.select { |width| width < batch }.reverse.map { |width| [width,Compute::Mode.prefill(width)] }
     end
 
     def initialize(model,layers,capacity,batch:,adapter:nil,pass:0,**options)

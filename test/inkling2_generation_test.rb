@@ -28,6 +28,13 @@ class Inkling2GenerationTest < Minitest::Test
     def kv_bytes(n) = 0
     def transfer_kv(*) = nil
 
+    def prefill(ids, pos)
+      ids.each_with_index do |id, i|
+        decode_token(id, pos + i)
+        yield(pos + i, 1) if block_given?
+      end
+    end
+
     def decode_token(id, pos)
       call = @calls.size
       @calls << [id, pos]

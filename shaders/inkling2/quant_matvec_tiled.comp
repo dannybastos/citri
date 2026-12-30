@@ -1,14 +1,18 @@
 #version 460
 #extension GL_EXT_integer_dot_product : require
+// One workgroup per output row. batch == 1 is the decode matvec (the
+// activation may be Q8_0-quantized in qx); batch > 1 reads F32 activation
+// rows at x + r * cols and writes out + r * rows (tiles of 16 rows reuse the
+// weight blocks).
 layout(local_size_x=64) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform P {
     uint weight, x, outv, rows, cols, qtype, row_bytes, expert_stride_bytes;
-    uint expert, scale_bits, accum, expert_ids_off, scale_off, tables, qx;
+    uint expert, scale_bits, accum, expert_ids_off, scale_off, tables, qx, batch;
 } p;
 #include "common.glsl"
 #include "quant_blocks.glsl"
-shared float red[64];
+shared float red[1024];
 void main() {
     uint row = gl_WorkGroupID.x;
     uint tid = gl_LocalInvocationID.x;
@@ -18,19 +22,49 @@ void main() {
     uint elems = quant_block_elems(p.qtype);
     uint block_bytes = quant_block_bytes(p.qtype);
     uint blocks = p.cols / elems;
-    float partial = 0.0;
-    for (uint b = tid; b < blocks; b += 64u)
-        partial += scalar_block_dot(p.qtype, row_start + b * block_bytes, b, p.x + b * elems);
-    red[tid] = partial;
-    barrier();
-    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
-        if (tid < stride) red[tid] += red[tid + stride];
+    float scale = p.scale_off != 0u ? f32_at(p.scale_off + p.expert) : uintBitsToFloat(p.scale_bits);
+    if (p.batch == 1u) {
+        float partial = 0.0;
+        for (uint b = tid; b < blocks; b += 64u)
+            partial += scalar_block_dot(p.qtype, row_start + b * block_bytes, b, p.x + b * elems);
+        red[tid] = partial;
         barrier();
+        for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+            if (tid < stride) red[tid] += red[tid + stride];
+            barrier();
+        }
+        if (tid == 0u) {
+            float value = red[0] * scale;
+            if (p.accum != 0u) value += f32_at(p.outv + row);
+            w[p.outv + row] = floatBitsToUint(value);
+        }
+        return;
     }
-    if (tid == 0u) {
-        float scale = p.scale_off != 0u ? f32_at(p.scale_off + p.expert) : uintBitsToFloat(p.scale_bits);
-        float value = red[0] * scale;
-        if (p.accum != 0u) value += f32_at(p.outv + row);
-        w[p.outv + row] = floatBitsToUint(value);
+    for (uint base = 0u; base < p.batch; base += 16u) {
+        uint nb = min(16u, p.batch - base);
+        float acc[16];
+        for (uint t = 0u; t < 16u; ++t) acc[t] = 0.0;
+        for (uint b = tid; b < blocks; b += 64u) {
+            uint waddr = row_start + b * block_bytes;
+            for (uint t = 0u; t < nb; ++t) {
+                uint qbase = p.qx != 0u ? p.qx + ((base + t) * blocks + b) * 9u : 0u;
+                acc[t] += block_dot_at(p.qtype, waddr, b, p.x + (base + t) * p.cols + b * elems, qbase);
+            }
+        }
+        for (uint t = 0u; t < nb; ++t) red[t * 64u + tid] = acc[t];
+        barrier();
+        for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+            if (tid < stride)
+                for (uint t = 0u; t < nb; ++t) red[t * 64u + tid] += red[t * 64u + tid + stride];
+            barrier();
+        }
+        if (tid == 0u) {
+            for (uint t = 0u; t < nb; ++t) {
+                float value = red[t * 64u] * scale;
+                if (p.accum != 0u) value += f32_at(p.outv + (base + t) * p.rows + row);
+                w[p.outv + (base + t) * p.rows + row] = floatBitsToUint(value);
+            }
+        }
+        barrier();
     }
 }

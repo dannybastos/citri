@@ -13,6 +13,13 @@ class Citri::Engine::Inkling2::RX7900XTX
     KV_GLOBAL_PER_TOKEN = 8 * 4096
     ARENA_LIMIT = 0xffffffff
     DEFAULT_CAP = 262_144
+    # Batched prefill schedules: temporaries, MoE buffers and the loop passes'
+    # alternate outputs (measured on the IQ3_S build: ~5.2 MiB in total and
+    # ~0.6 MiB in the largest group per batch row).
+    MAX_BATCH = 256
+    DEFAULT_BATCH = 128
+    BATCH_VRAM_PER_ROW = 6 << 20
+    BATCH_GROUP_PER_ROW = 640 << 10
     # Groups that hold global-attention slots and their global slot count.
     GLOBAL_GROUPS = [
       {layers: [5], global_slots: 1, state_slots: 1},
@@ -49,15 +56,31 @@ class Citri::Engine::Inkling2::RX7900XTX
       nil
     end
 
-    def max_capacity(model, gpu_index: nil)
+    # The prefill batch width: a power of two up to MAX_BATCH, capped by
+    # CITRON_PREFILL_BATCH (a smaller power of two) like the Qwen4 engine.
+    def prefill_batch(requested = nil)
+      cap = DEFAULT_BATCH
+      if (env = ENV['CITRON_PREFILL_BATCH']) && env.match?(/\A[1-9]\d*\z/)
+        n = env.to_i
+        cap = n.clamp(2, MAX_BATCH) if (n & (n - 1)).zero?
+      end
+      batch = requested || cap
+      unless batch.positive? && batch <= MAX_BATCH && (batch & (batch - 1)).zero?
+        raise ArgumentError, "prefill batch must be a power of two up to #{MAX_BATCH}, not #{batch}"
+      end
+      batch
+    end
+
+    def max_capacity(model, gpu_index: nil, batch: 1)
       caps = [model.context_length]
       if (vram = vram_total(gpu_index))
-        available = vram - weight_bytes(model) - SWA_KV_BYTES - CONV_STATE_BYTES - OVERHEAD_BYTES - RESERVE_BYTES
+        available = vram - weight_bytes(model) - SWA_KV_BYTES - CONV_STATE_BYTES - OVERHEAD_BYTES - RESERVE_BYTES -
+                    batch * BATCH_VRAM_PER_ROW
         caps << (available / KV_GLOBAL_PER_TOKEN) if available.positive?
       end
       GLOBAL_GROUPS.each do |group|
         weights = weight_bytes(model, only_layers: group[:layers])
-        fixed = weights + group[:state_slots] * 3 * 6656 * 4 + (64 << 10) + (16 << 20)
+        fixed = weights + group[:state_slots] * 3 * 6656 * 4 + (64 << 10) + (16 << 20) + batch * BATCH_GROUP_PER_ROW
         per_token = group[:global_slots] * 4096 + 24 * 4
         cap = (ARENA_LIMIT - fixed) / per_token
         caps << cap if cap.positive?
@@ -65,8 +88,8 @@ class Citri::Engine::Inkling2::RX7900XTX
       caps.min
     end
 
-    def resolve(model, requested, gpu_index: nil)
-      max = max_capacity(model, gpu_index: gpu_index)
+    def resolve(model, requested, gpu_index: nil, batch: 1)
+      max = max_capacity(model, gpu_index: gpu_index, batch: batch)
       if requested
         if requested > max
           raise ArgumentError, "context-size #{requested} exceeds the #{max} tokens that fit " \

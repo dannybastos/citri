@@ -7,8 +7,6 @@ class Citri::Engine::Inkling2::RX7900XTX
   # The K/V of the sliding-window slots is a ring read by position, so only the
   # global-attention K/V and the short-conv state are saved and restored.
   class Target
-    # Tokens between prefill progress reports.
-    CHUNK = 64
     attr_reader :tokens
 
     def initialize(graph)
@@ -31,17 +29,12 @@ class Citri::Engine::Inkling2::RX7900XTX
       logits
     end
 
-    # Prefills ids, reporting the prompt progress in chunks of up to 64 tokens
-    # as [first position, count].
+    # Prefills ids in the graph's batches, reporting the prompt progress as
+    # [first position, count] for each batch it takes.
     def prefill(ids)
       start = @tokens.size
-      ids.each_with_index do |id, i|
-        @graph.decode_token(id, position)
-        @tokens << id
-        yield(start + i - (CHUNK - 1), CHUNK) if block_given? && ((i + 1) % CHUNK).zero?
-      end
-      rest = ids.size % CHUNK
-      yield(start + ids.size - rest, rest) if block_given? && rest.positive?
+      @graph.prefill(ids, start) { |first, count| yield(first, count) if block_given? }
+      @tokens.concat(ids)
       nil
     end
 

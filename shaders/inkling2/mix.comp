@@ -1,8 +1,11 @@
 #version 460
+// Residual/loop block mixing. One workgroup per (row, query): row is the
+// token row of the state arrays (stride n_embd), the query weights are shared
+// by every row; out is [query][row] of n_embd.
 layout(local_size_x=64) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform P {
-    uint s0, s1, s2, s3, s4, n_states, query, n_queries, outv, eps_bits, n_embd;
+    uint s0, s1, s2, s3, s4, n_states, query, n_queries, outv, eps_bits, n_embd, rows;
 } p;
 #include "common.glsl"
 
@@ -20,11 +23,14 @@ shared float norm_scale[5];
 shared float weights[5];
 
 void main() {
-    uint q = gl_WorkGroupID.x;
+    uint wg = gl_WorkGroupID.x;
+    uint row = wg / p.n_queries;
+    uint q = wg % p.n_queries;
     uint tid = gl_LocalInvocationID.x;
     uint n = p.n_embd;
+    uint row_off = row * n;
     for (uint i = 0u; i < p.n_states; ++i) {
-        uint so = state_offset(i);
+        uint so = state_offset(i) + row_off;
         uint qo = p.query + q * n;
         float ss = 0.0;
         float dot = 0.0;
@@ -62,11 +68,11 @@ void main() {
         for (uint i = 0u; i < p.n_states; ++i) weights[i] /= total;
     }
     barrier();
-    uint obase = p.outv + q * n;
+    uint obase = p.outv + (q * p.rows + row) * n;
     for (uint d = tid; d < n; d += 64u) {
         float outv = 0.0;
         for (uint i = 0u; i < p.n_states; ++i)
-            outv += weights[i] * norm_scale[i] * f32_at(state_offset(i) + d);
+            outv += weights[i] * norm_scale[i] * f32_at(state_offset(i) + row_off + d);
         w[obase + d] = floatBitsToUint(outv);
     }
 }

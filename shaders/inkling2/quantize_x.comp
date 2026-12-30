@@ -2,13 +2,17 @@
 layout(local_size_x=64) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform P {
-    uint x, qx, nblocks;
+    uint x, qx, nblocks, rows;
 } p;
 #include "common.glsl"
+// Quantizes rows token vectors of nblocks * 32 floats into [rows][nblocks] Q8_0
+// blocks at qx + (r * nblocks + b) * 9.
 void main() {
-    uint b = gl_GlobalInvocationID.x;
-    if (b >= p.nblocks) return;
-    uint base = p.x + b * 32u;
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= p.rows * p.nblocks) return;
+    uint b = idx % p.nblocks;
+    uint r = idx / p.nblocks;
+    uint base = p.x + (r * p.nblocks + b) * 32u;
     float vals[32];
     float amax = 0.0;
     for (uint j = 0u; j < 32u; ++j) {
@@ -18,7 +22,7 @@ void main() {
     }
     float d = amax / 127.0;
     float id = amax > 0.0 ? 127.0 / amax : 0.0;
-    uint obase = p.qx + b * 9u;
+    uint obase = p.qx + idx * 9u;
     w[obase] = floatBitsToUint(d);
     for (uint k = 0u; k < 8u; ++k) {
         uint word = 0u;

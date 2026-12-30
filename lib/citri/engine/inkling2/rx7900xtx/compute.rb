@@ -6,12 +6,26 @@ class Citri::Engine::Inkling2::RX7900XTX
     OUT_OF_DEVICE_MEMORY = -2
 
     # Schedule modes: a kind (Kind, from compute.h) in the top 8 bits and a
-    # subtype in the low 24. The loop passes and the state reset are prefill
-    # subtypes; the prompt cache's state copies have kinds of their own.
+    # subtype in the low 24. The loop passes are prefill subtypes, 16 per
+    # pass: pass * 16 + log2(rows), so subtype 0 is the single-token decode of
+    # pass 0. 63 is the state reset; the state copies have kinds of their own.
     module Mode
+      PASS_STRIDE = 16
+
       def self.of(kind, subtype = 0) = kind << 24 | subtype
+      def self.subtype(mode) = mode & 0xffffff
+
+      # The schedule of loop pass p for rows tokens (a power of two).
+      def self.pass(pass, rows)
+        n = rows.bit_length - 1
+        unless rows.positive? && rows == 1 << n && n < PASS_STRIDE
+          raise ArgumentError, "expected a power of two up to #{1 << (PASS_STRIDE - 1)} rows, not #{rows}"
+        end
+        of(Kind::PREFILL, pass * PASS_STRIDE + n)
+      end
+
       DECODE = of(Kind::PREFILL)
-      RESET = of(Kind::PREFILL, 3)
+      RESET = of(Kind::PREFILL, 63)
       STATE_OUT = of(Kind::STATE_OUT)
       STATE_IN = of(Kind::STATE_IN)
     end

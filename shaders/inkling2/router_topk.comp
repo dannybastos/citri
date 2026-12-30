@@ -12,9 +12,15 @@ shared float red_val[64];
 shared uint red_idx[64];
 
 void main() {
+    // One workgroup per token row: logits [rows * n_experts], ids and weights
+    // [rows * n_used].
+    uint row = gl_WorkGroupID.x;
     uint tid = gl_LocalInvocationID.x;
+    uint logits = p.logits + row * p.n_experts;
+    uint out_ids = p.out_ids + row * p.n_used;
+    uint out_weights = p.out_weights + row * p.n_used;
     for (uint i = tid; i < p.n_experts; i += 64u) {
-        float l = f32_at(p.logits + i);
+        float l = f32_at(logits + i);
         float pr = 1.0 / (1.0 + exp(-l));
         probs[i] = pr;
         sel[i] = p.bias != 0u ? pr + f32_at(p.bias + i) : pr;
@@ -51,8 +57,8 @@ void main() {
                 }
             }
             chosen[k] = besti;
-            w[p.out_ids + k] = besti;
-            w[p.out_weights + k] = floatBitsToUint(probs[besti]);
+            w[out_ids + k] = besti;
+            w[out_weights + k] = floatBitsToUint(probs[besti]);
             sum += probs[besti];
         }
         barrier();
@@ -61,8 +67,8 @@ void main() {
         float denom = sum + uintBitsToFloat(p.eps_bits);
         float scale = uintBitsToFloat(p.scale_bits);
         for (uint k = 0u; k < p.n_used; ++k) {
-            float wv = uintBitsToFloat(w[p.out_weights + k]);
-            w[p.out_weights + k] = floatBitsToUint(wv / denom * scale);
+            float wv = uintBitsToFloat(w[out_weights + k]);
+            w[out_weights + k] = floatBitsToUint(wv / denom * scale);
         }
     }
 }

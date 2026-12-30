@@ -113,9 +113,8 @@ float q8_0_block(uint base, uint xbase) {
     return sum;
 }
 
-float q8_0_block_qx(uint base, uint block) {
+float q8_0_block_qx_at(uint base, uint qbase) {
     float dw = half_at(base);
-    uint qbase = p.qx + block * 9u;
     float dx = f32_at(qbase);
     int acc = 0;
     for (uint k = 0u; k < 8u; ++k)
@@ -134,9 +133,8 @@ float iq4_nl_block(uint base, uint xbase) {
     return sum;
 }
 
-float iq4_nl_block_qx(uint base, uint block) {
+float iq4_nl_block_qx_at(uint base, uint qbase) {
     float dw = half_at(base);
-    uint qbase = p.qx + block * 9u;
     float dx = f32_at(qbase);
     int acc = 0;
     for (uint j = 0u; j < 4u; ++j) {
@@ -416,11 +414,11 @@ float iq1_m_block(uint base, uint xbase) {
 }
 
 // One block's dot product (p.qx != 0 selects the integer-dot activation path
-// for Q8_0 and IQ4_NL).
+// for Q8_0 and IQ4_NL, at qx + block * 9).
 float scalar_block_dot(uint qtype, uint base, uint block, uint xbase) {
     switch (qtype) {
-        case 8u: return p.qx != 0u ? q8_0_block_qx(base, block) : q8_0_block(base, xbase);
-        case 20u: return p.qx != 0u ? iq4_nl_block_qx(base, block) : iq4_nl_block(base, xbase);
+        case 8u: return p.qx != 0u ? q8_0_block_qx_at(base, p.qx + block * 9u) : q8_0_block(base, xbase);
+        case 20u: return p.qx != 0u ? iq4_nl_block_qx_at(base, p.qx + block * 9u) : iq4_nl_block(base, xbase);
         case 42u: return q2_0_block(base, xbase);
         case 12u: return q4_k_block(base, xbase);
         case 13u: return q5_k_block(base, xbase);
@@ -437,4 +435,13 @@ float scalar_block_dot(uint qtype, uint base, uint block, uint xbase) {
         case 30u: return bf16_block(base, xbase);
         default: return 0.0;
     }
+}
+
+// The Q8_0-quantized activation of a particular block at qbase (0: F32 path).
+float block_dot_at(uint qtype, uint base, uint block, uint xbase, uint qbase) {
+    if (qbase != 0u) {
+        if (qtype == 8u) return q8_0_block_qx_at(base, qbase);
+        if (qtype == 20u) return iq4_nl_block_qx_at(base, qbase);
+    }
+    return scalar_block_dot(qtype, base, block, xbase);
 }

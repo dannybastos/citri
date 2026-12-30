@@ -1,0 +1,18 @@
+#version 460
+// Sums a token row's n_used expert outputs, weighted by the routed weights.
+layout(local_size_x=64) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform P { uint jobs, weights, outv, n_embd, n_used, total; } p;
+#include "common.glsl"
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.total) return;
+    uint r = i / p.n_embd;
+    uint o = i % p.n_embd;
+    float sum = 0.0;
+    for (uint k = 0u; k < p.n_used; ++k) {
+        uint job = r * p.n_used + k;
+        sum += f32_at(p.weights + job) * f32_at(p.jobs + job * p.n_embd + o);
+    }
+    w[p.outv + i] = floatBitsToUint(sum);
+}

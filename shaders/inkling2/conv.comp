@@ -1,8 +1,11 @@
 #version 460
+// Causal short-conv (k=4) per channel with the state kept in three history
+// slices. rows sequential token rows share the state: cur/out are [rows *
+// channels], the dynamic taps (global layers) [rows * n_heads * 4].
 layout(local_size_x=64) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform P {
-    uint cur, outv, weight, state, ch_offset, channels, dyn, n_heads, inv_bits, state_stride;
+    uint cur, outv, weight, state, ch_offset, channels, dyn, n_heads, inv_bits, state_stride, rows;
 } p;
 #include "common.glsl"
 void main() {
@@ -13,23 +16,32 @@ void main() {
     float past0 = f32_at(base + 0u);
     float past1 = f32_at(base + p.state_stride);
     float past2 = f32_at(base + 2u * p.state_stride);
-    float cur = f32_at(p.cur + ch);
     uint wb = p.weight + ch * 4u;
-    float conv = f32_at(wb + 0u) * past0 + f32_at(wb + 1u) * past1 +
-                 f32_at(wb + 2u) * past2 + f32_at(wb + 3u) * cur;
-    if (p.dyn != 0u) {
-        uint group = p.channels / p.n_heads;
-        uint head = ch / group;
-        uint tb = p.dyn + head * 4u;
-        // lag 0 selects the current input, lag l the input l tokens before it
-        conv += f32_at(tb + 0u) * cur;
-        conv += f32_at(tb + 1u) * past2;
-        conv += f32_at(tb + 2u) * past1;
-        conv += f32_at(tb + 3u) * past0;
+    float w0 = f32_at(wb + 0u);
+    float w1 = f32_at(wb + 1u);
+    float w2 = f32_at(wb + 2u);
+    float w3 = f32_at(wb + 3u);
+    float inv = uintBitsToFloat(p.inv_bits);
+    uint dyn_stride = p.n_heads * 4u;
+    for (uint r = 0u; r < p.rows; ++r) {
+        float cur = f32_at(p.cur + r * p.channels + ch);
+        float conv = w0 * past0 + w1 * past1 + w2 * past2 + w3 * cur;
+        if (p.dyn != 0u) {
+            uint group = p.channels / p.n_heads;
+            uint head = ch / group;
+            uint tb = p.dyn + r * dyn_stride + head * 4u;
+            // lag 0 selects the current input, lag l the input l tokens before it
+            conv += f32_at(tb + 0u) * cur;
+            conv += f32_at(tb + 1u) * past2;
+            conv += f32_at(tb + 2u) * past1;
+            conv += f32_at(tb + 3u) * past0;
+        }
+        w[p.outv + r * p.channels + ch] = floatBitsToUint((cur + conv) * inv);
+        past0 = past1;
+        past1 = past2;
+        past2 = cur;
     }
-    float result = (cur + conv) * uintBitsToFloat(p.inv_bits);
-    w[p.outv + ch] = floatBitsToUint(result);
-    w[base + 0u] = floatBitsToUint(past1);
-    w[base + p.state_stride] = floatBitsToUint(past2);
-    w[base + 2u * p.state_stride] = floatBitsToUint(cur);
+    w[base + 0u] = floatBitsToUint(past0);
+    w[base + p.state_stride] = floatBitsToUint(past1);
+    w[base + 2u * p.state_stride] = floatBitsToUint(past2);
 }

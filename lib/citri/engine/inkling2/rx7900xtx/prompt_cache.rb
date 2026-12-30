@@ -11,13 +11,13 @@ class Citri::Engine::Inkling2::RX7900XTX
   # state of their checkpoints, and a saved session (/slots) is this state.
   class PromptCache < Citri::PromptCache
     def initialize(model, vocab, capacity, special_ids: {}, gpu_index: nil, sessions: 4, ram_mib: 1024,
-                   storage: :ram, graph: nil)
+                   storage: :ram, graph: nil, prefill_batch: 1)
       super(capacity, sessions: sessions, ram_mib: ram_mib, storage: storage)
       @model, @vocab, @gpu_index = model, vocab, gpu_index
       @vocab_unpadded = model.vocab_size_unpadded
       @model_end_id = special_ids['<|content_model_end_sampling|>']
       @graph = graph
-      @graph_options = {capacity: capacity, gpu_index: gpu_index}
+      @graph_options = {capacity: capacity, gpu_index: gpu_index, batch: prefill_batch}
     end
 
     # What a saved session depends on: the model file and the state's layout.
