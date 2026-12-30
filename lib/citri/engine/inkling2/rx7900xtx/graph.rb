@@ -459,7 +459,7 @@ class Citri::Engine::Inkling2::RX7900XTX
           # only the very large F32 mats keep the full-row path.
           if batch > 1
             if rows <= 4096
-              s.emit('f32matvec_tiled', [info[:offset], x, out, rows, cols, batch], rows)
+              s.emit('f32matvec_tiled', [info[:offset], x, out, rows, cols, batch], rows * ((batch + 15) / 16))
             else
               s.emit('f32matmul', [info[:offset], x, out, rows, cols, batch], (rows + 63) / 64)
             end

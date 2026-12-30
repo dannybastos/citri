@@ -1,4 +1,10 @@
 #version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+// Router top-k: sigmoid(logit) (+ bias) and the n_used largest experts per
+// token row, with the weights normalized by their sum and scaled. The
+// selection reduces with subgroupClusteredMax (value) then subgroupClusteredMin
+// (index) across the two waves: the old serial 64-entry scan in lane 0 made
+// each selected expert cost ~20 us (router_topk was 10% of decode).
 layout(local_size_x=64) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform P {
@@ -8,14 +14,15 @@ layout(push_constant) uniform P {
 shared float probs[128];
 shared float sel[128];
 shared uint chosen[8];
-shared float red_val[64];
-shared uint red_idx[64];
+shared float wave_val[2];
+shared uint wave_idx[2];
 
 void main() {
     // One workgroup per token row: logits [rows * n_experts], ids and weights
     // [rows * n_used].
     uint row = gl_WorkGroupID.x;
     uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 31u, wave = tid >> 5;
     uint logits = p.logits + row * p.n_experts;
     uint out_ids = p.out_ids + row * p.n_used;
     uint out_weights = p.out_weights + row * p.n_used;
@@ -42,20 +49,16 @@ void main() {
                 bv = v; bi = i; found = true;
             }
         }
-        red_val[tid] = bv;
-        red_idx[tid] = found ? bi : 0xffffffffu;
+        float vb = subgroupClusteredMax(bv, 32);
+        if (lane == 0u) wave_val[wave] = vb;
         barrier();
+        float wmax = max(wave_val[0], wave_val[1]);
+        uint cand = (found && bv == wmax) ? bi : 0xffffffffu;
+        uint sv = subgroupClusteredMin(cand, 32);
+        if (lane == 0u) wave_idx[wave] = sv;
+        barrier();
+        uint besti = min(wave_idx[0], wave_idx[1]);
         if (tid == 0u) {
-            float best = -3.4e38;
-            uint besti = 0xffffffffu;
-            for (uint t = 0u; t < 64u; ++t) {
-                uint idx = red_idx[t];
-                if (idx == 0xffffffffu) continue;
-                float v = red_val[t];
-                if (besti == 0xffffffffu || v > best || (v == best && idx < besti)) {
-                    best = v; besti = idx;
-                }
-            }
             chosen[k] = besti;
             w[out_ids + k] = besti;
             w[out_weights + k] = floatBitsToUint(probs[besti]);

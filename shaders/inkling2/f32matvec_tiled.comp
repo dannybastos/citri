@@ -15,7 +15,11 @@ layout(push_constant) uniform P {
 #define F32_TILE_WAVE(t) if ((t) < nb) red[(t) * 8u + wave] = subgroupClusteredAdd(a##t, 32);
 shared float red[16 * 8];
 void main() {
-    uint row = gl_WorkGroupID.x;
+    // grid = rows * ceil(batch / 16): one workgroup per (row, 16-token tile),
+    // which gives 4-8x more workgroups than looping the tiles inside for the
+    // 64-row loop control matrices at batch 128.
+    uint row = gl_WorkGroupID.x % p.rows;
+    uint base = (gl_WorkGroupID.x / p.rows) * 16u;
     uint tid = gl_LocalInvocationID.x;
     uint lane = tid & 31u, wave = tid >> 5;
     uint wb = p.weight + row * p.cols;
@@ -30,7 +34,7 @@ void main() {
             w[p.outv + row] = floatBitsToUint(red[0] + red[1] + red[2] + red[3] + red[4] + red[5] + red[6] + red[7]);
         return;
     }
-    for (uint base = 0u; base < p.batch; base += 16u) {
+    {
         uint nb = min(16u, p.batch - base);
         float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0, a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
         float a8 = 0.0, a9 = 0.0, a10 = 0.0, a11 = 0.0, a12 = 0.0, a13 = 0.0, a14 = 0.0, a15 = 0.0;
