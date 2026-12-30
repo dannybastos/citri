@@ -1,4 +1,4 @@
-**Citron has become [Citri](https://github.com/kazuho/citri): a runtime, and engines that each run one model on one kind of hardware, distributed as RubyGems. This repository, Citron's original home, now maintains the engine for Qwen4 on the Radeon RX 7900 XTX (`Qwen4/RX7900XTX`) and the engine for Inkling-2-Mini (`Inkling2`) on the same RDNA3/RDNA4 Radeons. See [#29](https://github.com/kazuho/citri-qwen4-rx7900xtx/issues/29) for the migration.**
+**Citron has become [Citri](https://github.com/kazuho/citri): a runtime, and engines that each run one model on one kind of hardware, distributed as RubyGems. This repository, Citron's original home, now maintains the engine for Qwen4 on the Radeon RX 7900 XTX (`Qwen4/RX7900XTX`) and the engine for Inkling-2-Mini (`Inkling2`) on the same RDNA3/RDNA4 Radeons (session notes and guide: [INKLING2.md](INKLING2.md)). See [#29](https://github.com/kazuho/citri-qwen4-rx7900xtx/issues/29) for the migration.**
 
 **Engines for other hardware, including macOS, are listed on the [Citri wiki](https://github.com/kazuho/citri/wiki).**
 
