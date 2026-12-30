@@ -11,12 +11,12 @@ class Citri::Engine::Inkling2::RX7900XTX
   class Graph
     SHADERS = %w[
       rmsnorm f32matvec quant_matvec l2clip conv mix control_apply router_topk situ
-      kv_store attn_scores attn_softmax attn_values sigmoid_mul add_scaled softcap fill_zero
+      kv_store attn_scores attn_softmax attn_values sigmoid_mul add_scaled softcap fill_zero quantize_x quant_matvec_tiled f32matvec_tiled
     ].freeze
     QTYPE_IDS = {
       'Q8_0' => 8, 'IQ4_NL' => 20, 'Q2_0' => 42, 'Q4_K' => 12, 'Q5_K' => 13, 'Q6_K' => 14,
       'IQ4_XS' => 23, 'IQ2_XXS' => 16, 'IQ2_XS' => 17, 'IQ2_S' => 22, 'IQ3_XXS' => 18,
-      'IQ3_S' => 21, 'IQ1_S' => 19, 'IQ1_M' => 29
+      'IQ3_S' => 21, 'IQ1_S' => 19, 'IQ1_M' => 29, 'F16' => 1, 'BF16' => 30
     }.freeze
     EMBED = 2304
     N_HEAD = 24
@@ -49,7 +49,10 @@ class Citri::Engine::Inkling2::RX7900XTX
         @ops = []
         @marks = {}
         @scratch = 0
+        @qx_cache = {}
       end
+
+      def qx_cache = @qx_cache
 
       def alloc(n)
         offset = @words
@@ -254,27 +257,58 @@ class Citri::Engine::Inkling2::RX7900XTX
         out
       end
 
+      def fast_quant?(info)
+        %w[Q8_0 IQ4_NL].include?(info[:type])
+      end
+
+      # Quantizes an activation vector to Q8_0 blocks for the integer-dot
+      # matvec kernels. Cached by offset because a fresh temporary is never
+      # rewritten within a schedule.
+      def quantize_input(s, x, cols, cache: true)
+        return s.qx_cache[x] if cache && s.qx_cache.key?(x)
+        blocks = cols / 32
+        out = s.alloc(blocks * 9)
+        s.emit('quantize_x', [x, out, blocks], (blocks + 63) / 64)
+        s.qx_cache[x] = out if cache
+        out
+      end
+
       def matvec(s, info, x, rows: nil, cols: nil)
         rows ||= info[:rows]
         cols ||= info[:cols]
         out = s.alloc(rows)
         case info[:type]
         when 'F32'
-          s.emit('f32matvec', [info[:offset], x, out, rows, cols], (rows + 63) / 64)
+          params = [info[:offset], x, out, rows, cols]
+          if rows <= 512
+            s.emit('f32matvec_tiled', params, rows)
+          else
+            s.emit('f32matvec', params, (rows + 63) / 64)
+          end
         when *QTYPE_IDS.keys
-          s.emit('quant_matvec', [info[:offset], x, out, rows, cols, QTYPE_IDS.fetch(info[:type]),
-                                  info[:row_bytes], info[:expert_stride_bytes], 0, bits(1.0), 0, 0, 0, @tables_offset],
-                 (rows + 63) / 64)
+          qx = fast_quant?(info) ? quantize_input(s, x, cols) : 0
+          params = [info[:offset], x, out, rows, cols, QTYPE_IDS.fetch(info[:type]),
+                    info[:row_bytes], info[:expert_stride_bytes], 0, bits(1.0), 0, 0, 0, @tables_offset, qx]
+          if rows <= 4096
+            s.emit('quant_matvec_tiled', params, rows)
+          else
+            s.emit('quant_matvec', params, (rows + 63) / 64)
+          end
         else
           raise ArgumentError, "unsupported tensor type #{info[:type]} in #{info[:name]}"
         end
         out
       end
 
-      def emit_expert(s, info, x, out, rows:, k:, ids_off:, scale_off: nil, accum: false)
-        s.emit('quant_matvec', [info[:offset], x, out, rows, info[:cols], QTYPE_IDS.fetch(info[:type]),
-                                info[:row_bytes], info[:expert_stride_bytes], k, bits(1.0), accum ? 1 : 0,
-                                ids_off, scale_off || 0, @tables_offset], (rows + 63) / 64)
+      def emit_expert(s, info, x, out, rows:, k:, ids_off:, scale_off: nil, accum: false, qx: 0)
+        params = [info[:offset], x, out, rows, info[:cols], QTYPE_IDS.fetch(info[:type]),
+                  info[:row_bytes], info[:expert_stride_bytes], k, bits(1.0), accum ? 1 : 0,
+                  ids_off, scale_off || 0, @tables_offset, qx]
+        if rows <= 4096
+          s.emit('quant_matvec_tiled', params, rows)
+        else
+          s.emit('quant_matvec', params, (rows + 63) / 64)
+        end
       end
 
       def mix(s, states, query_offset, n_queries)
@@ -424,10 +458,13 @@ class Citri::Engine::Inkling2::RX7900XTX
         lb = bits(@model.arch('activation.situ_linear_beta'))
         gate_up_info = layer_tensor(phys, 'ffn_gate_up_exps.weight')
         down_info = layer_tensor(phys, 'ffn_down_exps.weight')
+        qx_ffn = fast_quant?(gate_up_info) ? quantize_input(s, ffn_norm, EMBED) : 0
         N_USED.times do |k|
-          emit_expert(s, gate_up_info, ffn_norm, gate_up, rows: 2 * N_FF, k: k, ids_off: ids)
+          emit_expert(s, gate_up_info, ffn_norm, gate_up, rows: 2 * N_FF, k: k, ids_off: ids, qx: qx_ffn)
           s.emit('situ', [gate_up, act, N_FF, beta, lb], (N_FF + 63) / 64)
-          emit_expert(s, down_info, act, moe, rows: EMBED, k: k, ids_off: ids, scale_off: weights, accum: k.positive?)
+          qx_act = fast_quant?(down_info) ? quantize_input(s, act, N_FF, cache: false) : 0
+          emit_expert(s, down_info, act, moe, rows: EMBED, k: k, ids_off: ids, scale_off: weights,
+                      accum: k.positive?, qx: qx_act)
         end
         s.marks["ffn_moe_out-#{slot}"] = [moe, EMBED]
         ffn_conv = conv(s, moe, layer_tensor(phys, 'ffn_post_conv.weight'), slot, ch_offset: 2 * N_KV + EMBED,

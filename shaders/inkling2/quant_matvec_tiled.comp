@@ -1,0 +1,36 @@
+#version 460
+#extension GL_EXT_integer_dot_product : require
+layout(local_size_x=64) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform P {
+    uint weight, x, outv, rows, cols, qtype, row_bytes, expert_stride_bytes;
+    uint expert, scale_bits, accum, expert_ids_off, scale_off, tables, qx;
+} p;
+#include "common.glsl"
+#include "quant_blocks.glsl"
+shared float red[64];
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint expert = p.expert_ids_off != 0u ? w[p.expert_ids_off + p.expert] : p.expert;
+    uint byte_base = p.weight * 4u + expert * p.expert_stride_bytes;
+    uint row_start = byte_base + row * p.row_bytes;
+    uint elems = quant_block_elems(p.qtype);
+    uint block_bytes = quant_block_bytes(p.qtype);
+    uint blocks = p.cols / elems;
+    float partial = 0.0;
+    for (uint b = tid; b < blocks; b += 64u)
+        partial += scalar_block_dot(p.qtype, row_start + b * block_bytes, b, p.x + b * elems);
+    red[tid] = partial;
+    barrier();
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) red[tid] += red[tid + stride];
+        barrier();
+    }
+    if (tid == 0u) {
+        float scale = p.scale_off != 0u ? f32_at(p.scale_off + p.expert) : uintBitsToFloat(p.scale_bits);
+        float value = red[0] * scale;
+        if (p.accum != 0u) value += f32_at(p.outv + row);
+        w[p.outv + row] = floatBitsToUint(value);
+    }
+}

@@ -5,37 +5,64 @@ layout(push_constant) uniform P {
     uint logits, bias, out_ids, out_weights, n_experts, n_used, scale_bits, eps_bits;
 } p;
 #include "common.glsl"
+shared float probs[128];
+shared float sel[128];
+shared uint chosen[8];
+shared float red_val[64];
+shared uint red_idx[64];
+
 void main() {
-    if (gl_GlobalInvocationID.x != 0u) return;
-    float probs[256];
-    float sel[256];
-    bool used[256];
-    for (uint i = 0u; i < p.n_experts; ++i) {
+    uint tid = gl_LocalInvocationID.x;
+    for (uint i = tid; i < p.n_experts; i += 64u) {
         float l = f32_at(p.logits + i);
         float pr = 1.0 / (1.0 + exp(-l));
         probs[i] = pr;
         sel[i] = p.bias != 0u ? pr + f32_at(p.bias + i) : pr;
-        used[i] = false;
     }
+    barrier();
     float sum = 0.0;
     for (uint k = 0u; k < p.n_used; ++k) {
-        uint best = 0u;
         float bv = -3.4e38;
+        uint bi = 0u;
         bool found = false;
-        for (uint i = 0u; i < p.n_experts; ++i) {
-            if (!used[i] && (!found || sel[i] > bv)) {
-                best = i; bv = sel[i]; found = true;
+        for (uint i = tid; i < p.n_experts; i += 64u) {
+            bool taken = false;
+            for (uint c = 0u; c < k; ++c) {
+                if (chosen[c] == i) { taken = true; break; }
+            }
+            if (taken) continue;
+            float v = sel[i];
+            if (!found || v > bv || (v == bv && i < bi)) {
+                bv = v; bi = i; found = true;
             }
         }
-        used[best] = true;
-        w[p.out_ids + k] = best;
-        w[p.out_weights + k] = floatBitsToUint(probs[best]);
-        sum += probs[best];
+        red_val[tid] = bv;
+        red_idx[tid] = found ? bi : 0xffffffffu;
+        barrier();
+        if (tid == 0u) {
+            float best = -3.4e38;
+            uint besti = 0xffffffffu;
+            for (uint t = 0u; t < 64u; ++t) {
+                uint idx = red_idx[t];
+                if (idx == 0xffffffffu) continue;
+                float v = red_val[t];
+                if (besti == 0xffffffffu || v > best || (v == best && idx < besti)) {
+                    best = v; besti = idx;
+                }
+            }
+            chosen[k] = besti;
+            w[p.out_ids + k] = besti;
+            w[p.out_weights + k] = floatBitsToUint(probs[besti]);
+            sum += probs[besti];
+        }
+        barrier();
     }
-    float denom = sum + uintBitsToFloat(p.eps_bits);
-    float scale = uintBitsToFloat(p.scale_bits);
-    for (uint k = 0u; k < p.n_used; ++k) {
-        float wv = uintBitsToFloat(w[p.out_weights + k]);
-        w[p.out_weights + k] = floatBitsToUint(wv / denom * scale);
+    if (tid == 0u) {
+        float denom = sum + uintBitsToFloat(p.eps_bits);
+        float scale = uintBitsToFloat(p.scale_bits);
+        for (uint k = 0u; k < p.n_used; ++k) {
+            float wv = uintBitsToFloat(w[p.out_weights + k]);
+            w[p.out_weights + k] = floatBitsToUint(wv / denom * scale);
+        }
     }
 }
