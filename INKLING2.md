@@ -642,6 +642,18 @@ echo "The capital of France is" | ruby -Ilib bin/citri -e Inkling2 \
     `relL2` ~1e-2–4e-2 nos logits (o llama.cpp também varia com a largura do
     lote). Compare top-1/top-5 e valide com o `qx` ligado dos dois lados para
     isolar bugs reais (aí a diferença cai a 3e-5).
+17. **Tentativa de tile escalar (F3) regrediu**: transformar `scalar_block_dot`
+    em `block_dot_tile` (decodifica 1 peso e multiplica em `acc[0..nb)` com
+    `xb[16]`/`acc[16]` de parâmetros) validou todos os 16 tipos contra
+    `build/inkling2-ref/quant` (rel ~1e-7, `build/test-quant-batch.rb`), mas o
+    desempenho caiu de 50 para 19–26 tok/s no lote. Causa provável: função
+    grande com `switch` por bloco + arrays locais indexados por variável (vão
+    para memória local / quebram o pipeline) em vez de registradores. O
+    caminho certo é especializar o tipo em tempo de compilação de pipeline
+    (`layout(constant_id=0) const uint QTYPE` + `Compute.add_variant`, como o
+    Qwen4 faz em `tile_matvec`/`qwen4_*_prompt`, mapeando nome→índice por
+    tipo), aí o `switch` some e o laço de linhas desenrola em registradores —
+    reverter a tentativa deixou o F2 intacto.
 
 ## 10. Limitações e próximos passos
 
@@ -849,8 +861,18 @@ Implementado e validado no R9700 (detalhes em §6 e números em §8).
 Hoje: ~16–18 tok/s, ~3000 dispatches/token, 12 dos 14 tipos GGUF ainda em
 caminho escalar F32, ~9 KiB copiados host↔device por grupo × 12 × 5.
 
+- [ ] **Especializar o tipo de quantização por pipeline** (`layout(constant_id=0)
+      const uint QTYPE` + `Compute.add_variant`, padrão do Qwen4 em
+      `graph.rb:133`): remove o `switch (qtype)` de `scalar_block_dot`/matvec e
+      os kernels MoE; `@kernels` passa a mapear `nome → índice por tipo`
+      (`QTYPE_IDS`). Base para os itens abaixo (lição 17: a versão genérica com
+      arrays locais regrediu de 50 para 19–26 tok/s).
 - [ ] caminho inteiro (`dotPacked4x8`/`dp4a`) + ativação Q8_0 para IQ1/IQ2/IQ3/
       Q2_0/Q4_K/Q5_K/Q6_K/IQ4_XS
+- [ ] lote: decodificar o bloco de peso uma vez por tile em registradores
+      (laço `nb` desenrolado com bound constante após a especialização),
+      validando com `build/test-quant-batch.rb` (16 tipos) e comparando top-1
+      contra o decode
 - [ ] cooperative matrix/WMMA (gfx11/gfx12) para `quant_matvec(_tiled)` e
       `f32matvec(_tiled)` (reusar padrão `build/rdna4/` e `CITRON_FORCE_SCALAR`)
 - [ ] fusões para cortar dispatches (`rmsnorm+matvec`, `add_scaled`,
