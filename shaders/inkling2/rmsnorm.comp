@@ -1,31 +1,32 @@
 #version 460
+#extension GL_KHR_shader_subgroup_clustered : require
 // One workgroup per row of n floats; out_stride (0 = n) lets the normalized
-// rows be written into wider rows (the loop control's concatenation).
-layout(local_size_x=64) in;
+// rows be written into wider rows (the loop control's concatenation). 256
+// threads (8 waves) per row and a single subgroup-clustered reduction: the
+// old 64-thread/6-barrier version was latency bound (41 us at rows 1..16).
+layout(local_size_x=256) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform P {
     uint x, outv, weight, n, eps_bits, out_stride;
 } p;
 #include "common.glsl"
-shared float red[64];
+shared float red[8];
 void main() {
     uint row = gl_WorkGroupID.x;
     uint tid = gl_LocalInvocationID.x;
     uint base = p.x + row * p.n;
     float sum = 0.0;
-    for (uint j = tid; j < p.n; j += 64u) {
+    for (uint j = tid; j < p.n; j += 256u) {
         float v = f32_at(base + j);
         sum += v * v;
     }
-    red[tid] = sum;
+    float wsum = subgroupClusteredAdd(sum, 32);
+    if ((tid & 31u) == 0u) red[tid >> 5] = wsum;
     barrier();
-    for (uint s = 32u; s > 0u; s >>= 1u) {
-        if (tid < s) red[tid] += red[tid + s];
-        barrier();
-    }
-    float inv = 1.0 / sqrt(red[0] / float(p.n) + uintBitsToFloat(p.eps_bits));
+    float total = red[0] + red[1] + red[2] + red[3] + red[4] + red[5] + red[6] + red[7];
+    float inv = 1.0 / sqrt(total / float(p.n) + uintBitsToFloat(p.eps_bits));
     uint obase = p.outv + row * (p.out_stride != 0u ? p.out_stride : p.n);
-    for (uint j = tid; j < p.n; j += 64u) {
+    for (uint j = tid; j < p.n; j += 256u) {
         float v = f32_at(base + j) * inv;
         if (p.weight != 0u) v *= f32_at(p.weight + j);
         w[obase + j] = floatBitsToUint(v);

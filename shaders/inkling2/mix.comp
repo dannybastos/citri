@@ -1,8 +1,11 @@
 #version 460
+#extension GL_KHR_shader_subgroup_clustered : require
 // Residual/loop block mixing. One workgroup per (row, query): row is the
 // token row of the state arrays (stride n_embd), the query weights are shared
-// by every row; out is [query][row] of n_embd.
-layout(local_size_x=64) in;
+// by every row; out is [query][row] of n_embd. 256 threads (8 waves) with a
+// subgroup-clustered reduction per state replace the old serial 64-entry sum
+// in lane 0 (mix was 15% of decode at 69 us/dispatch).
+layout(local_size_x=256) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform P {
     uint s0, s1, s2, s3, s4, n_states, query, n_queries, outv, eps_bits, n_embd, rows;
@@ -17,8 +20,8 @@ uint state_offset(uint i) {
     return p.s4;
 }
 
-shared float red_ss[5 * 64];
-shared float red_dot[5 * 64];
+shared float red_ss[5 * 8];
+shared float red_dot[5 * 8];
 shared float norm_scale[5];
 shared float weights[5];
 
@@ -27,21 +30,26 @@ void main() {
     uint row = wg / p.n_queries;
     uint q = wg % p.n_queries;
     uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 31u, wave = tid >> 5;
     uint n = p.n_embd;
     uint row_off = row * n;
     for (uint i = 0u; i < p.n_states; ++i) {
         uint so = state_offset(i) + row_off;
         uint qo = p.query + q * n;
         float ss = 0.0;
-        float dot = 0.0;
-        for (uint d = tid; d < n; d += 64u) {
+        float dotv = 0.0;
+        for (uint d = tid; d < n; d += 256u) {
             float sv = f32_at(so + d);
             float qv = f32_at(qo + d);
             ss += sv * sv;
-            dot += sv * qv;
+            dotv += sv * qv;
         }
-        red_ss[i * 64u + tid] = ss;
-        red_dot[i * 64u + tid] = dot;
+        float ss_w = subgroupClusteredAdd(ss, 32);
+        float dot_w = subgroupClusteredAdd(dotv, 32);
+        if (lane == 0u) {
+            red_ss[i * 8u + wave] = ss_w;
+            red_dot[i * 8u + wave] = dot_w;
+        }
     }
     barrier();
     if (tid == 0u) {
@@ -49,14 +57,14 @@ void main() {
         float best = -3.4e38;
         for (uint i = 0u; i < p.n_states; ++i) {
             float ss = 0.0;
-            float dot = 0.0;
-            for (uint t = 0u; t < 64u; ++t) {
-                ss += red_ss[i * 64u + t];
-                dot += red_dot[i * 64u + t];
+            float dotv = 0.0;
+            for (uint t = 0u; t < 8u; ++t) {
+                ss += red_ss[i * 8u + t];
+                dotv += red_dot[i * 8u + t];
             }
             float scale = 1.0 / sqrt(ss / float(n) + uintBitsToFloat(p.eps_bits));
             norm_scale[i] = scale;
-            float score = dot * scale * (1.0 / sqrt(float(n)));
+            float score = dotv * scale * (1.0 / sqrt(float(n)));
             scores[i] = score;
             if (score > best) best = score;
         }
@@ -69,7 +77,7 @@ void main() {
     }
     barrier();
     uint obase = p.outv + (q * p.rows + row) * n;
-    for (uint d = tid; d < n; d += 64u) {
+    for (uint d = tid; d < n; d += 256u) {
         float outv = 0.0;
         for (uint i = 0u; i < p.n_states; ++i)
             outv += weights[i] * norm_scale[i] * f32_at(state_offset(i) + row_off + d);

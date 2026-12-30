@@ -1,49 +1,57 @@
 #version 460
+#extension GL_KHR_shader_subgroup_clustered : require
 // One workgroup per output row; batch > 1 reads F32 activation rows at
-// x + r * cols and writes out + r * rows.
-layout(local_size_x=64) in;
+// x + r * cols and writes out + r * rows. 256 threads (8 waves) per row with
+// subgroup-clustered reductions: the 64-thread version was latency bound
+// (64-row grids gave 2 waves per workgroup) and its row-tile accumulators as a
+// local array landed in Function storage (INKLING2.md lesson 17).
+layout(local_size_x=256) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform P {
     uint weight, x, outv, rows, cols, batch;
 } p;
 #include "common.glsl"
-shared float red[1024];
+#define F32_TILE_ACC(t) if ((t) < nb) a##t += wv * f32_at(p.x + (base + (t)) * p.cols + k);
+#define F32_TILE_WAVE(t) if ((t) < nb) red[(t) * 8u + wave] = subgroupClusteredAdd(a##t, 32);
+shared float red[16 * 8];
 void main() {
     uint row = gl_WorkGroupID.x;
     uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 31u, wave = tid >> 5;
     uint wb = p.weight + row * p.cols;
     if (p.batch == 1u) {
         float sum = 0.0;
-        for (uint k = tid; k < p.cols; k += 64u)
+        for (uint k = tid; k < p.cols; k += 256u)
             sum += f32_at(wb + k) * f32_at(p.x + k);
-        red[tid] = sum;
+        float wsum = subgroupClusteredAdd(sum, 32);
+        if (lane == 0u) red[wave] = wsum;
         barrier();
-        for (uint s = 32u; s > 0u; s >>= 1u) {
-            if (tid < s) red[tid] += red[tid + s];
-            barrier();
-        }
-        if (tid == 0u) w[p.outv + row] = floatBitsToUint(red[0]);
+        if (tid == 0u)
+            w[p.outv + row] = floatBitsToUint(red[0] + red[1] + red[2] + red[3] + red[4] + red[5] + red[6] + red[7]);
         return;
     }
     for (uint base = 0u; base < p.batch; base += 16u) {
         uint nb = min(16u, p.batch - base);
-        float acc[16];
-        for (uint t = 0u; t < 16u; ++t) acc[t] = 0.0;
-        for (uint k = tid; k < p.cols; k += 64u) {
+        float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0, a4 = 0.0, a5 = 0.0, a6 = 0.0, a7 = 0.0;
+        float a8 = 0.0, a9 = 0.0, a10 = 0.0, a11 = 0.0, a12 = 0.0, a13 = 0.0, a14 = 0.0, a15 = 0.0;
+        for (uint k = tid; k < p.cols; k += 256u) {
             float wv = f32_at(wb + k);
-            for (uint t = 0u; t < nb; ++t)
-                acc[t] += wv * f32_at(p.x + (base + t) * p.cols + k);
+            F32_TILE_ACC(0) F32_TILE_ACC(1) F32_TILE_ACC(2) F32_TILE_ACC(3)
+            F32_TILE_ACC(4) F32_TILE_ACC(5) F32_TILE_ACC(6) F32_TILE_ACC(7)
+            F32_TILE_ACC(8) F32_TILE_ACC(9) F32_TILE_ACC(10) F32_TILE_ACC(11)
+            F32_TILE_ACC(12) F32_TILE_ACC(13) F32_TILE_ACC(14) F32_TILE_ACC(15)
         }
-        for (uint t = 0u; t < nb; ++t) red[t * 64u + tid] = acc[t];
+        F32_TILE_WAVE(0) F32_TILE_WAVE(1) F32_TILE_WAVE(2) F32_TILE_WAVE(3)
+        F32_TILE_WAVE(4) F32_TILE_WAVE(5) F32_TILE_WAVE(6) F32_TILE_WAVE(7)
+        F32_TILE_WAVE(8) F32_TILE_WAVE(9) F32_TILE_WAVE(10) F32_TILE_WAVE(11)
+        F32_TILE_WAVE(12) F32_TILE_WAVE(13) F32_TILE_WAVE(14) F32_TILE_WAVE(15)
         barrier();
-        for (uint s = 32u; s > 0u; s >>= 1u) {
-            if (tid < s)
-                for (uint t = 0u; t < nb; ++t) red[t * 64u + tid] += red[t * 64u + tid + s];
-            barrier();
+        if (tid < nb) {
+            uint o = tid * 8u;
+            float total = red[o] + red[o + 1u] + red[o + 2u] + red[o + 3u] +
+                          red[o + 4u] + red[o + 5u] + red[o + 6u] + red[o + 7u];
+            w[p.outv + (base + tid) * p.rows + row] = floatBitsToUint(total);
         }
-        if (tid == 0u)
-            for (uint t = 0u; t < nb; ++t)
-                w[p.outv + (base + t) * p.rows + row] = floatBitsToUint(red[t * 64u]);
         barrier();
     }
 }

@@ -454,13 +454,16 @@ class Citri::Engine::Inkling2::RX7900XTX
         out = s.alloc(batch * rows)
         case info[:type]
         when 'F32'
+          # The tiled kernel is ~7x faster than the full-row one for the
+          # 2304x64 loop control matrices (0.23 -> 0.03 ms at batch 16), so
+          # only the very large F32 mats keep the full-row path.
           if batch > 1
-            if rows <= 512
+            if rows <= 4096
               s.emit('f32matvec_tiled', [info[:offset], x, out, rows, cols, batch], rows)
             else
               s.emit('f32matmul', [info[:offset], x, out, rows, cols, batch], (rows + 63) / 64)
             end
-          elsif rows <= 512
+          elsif rows <= 4096
             s.emit('f32matvec_tiled', [info[:offset], x, out, rows, cols, 1], rows)
           else
             s.emit('f32matvec', [info[:offset], x, out, rows, cols], (rows + 63) / 64)
