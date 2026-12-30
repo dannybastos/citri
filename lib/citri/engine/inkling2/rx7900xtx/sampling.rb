@@ -15,6 +15,9 @@ class Citri::Engine::Inkling2::RX7900XTX
     DEFAULT_DEFAULTS = {temperature: 1.0, top_p: 1.0, top_k: 50, min_p: 0.0}.freeze
     HISTORY = 64
     attr_reader :reasoning, :temperature, :reasoning_temperature, :top_k, :top_p, :min_p, :presence_penalty, :repetition_penalty
+    # Whether the generated stream is inside a thinking block, which the
+    # reasoning temperature applies to.
+    attr_accessor :thinking
 
     # Same rules as the embedded chat template: names must be known (trimmed),
     # numbers must be within [0.0, 0.99] and an absent effort defaults to high.
@@ -50,6 +53,7 @@ class Citri::Engine::Inkling2::RX7900XTX
       @min_p = Float(min_p.nil? ? base.fetch(:min_p) : min_p)
       @presence_penalty = Float(presence_penalty.nil? ? 0.0 : presence_penalty)
       @repetition_penalty = Float(repetition_penalty.nil? ? 1.0 : repetition_penalty)
+      @thinking = false
       raise ArgumentError, 'temperature must be finite and nonnegative' unless @temperature.finite? && @temperature >= 0
       if @reasoning_temperature && !(@reasoning_temperature.finite? && @reasoning_temperature >= 0)
         raise ArgumentError, 'reasoning_temperature must be finite and nonnegative'
@@ -65,6 +69,10 @@ class Citri::Engine::Inkling2::RX7900XTX
     def effort_text = self.class.format_effort_number(effort_number)
     def greedy? = @temperature.zero?
     def penalties? = !@presence_penalty.zero? || @repetition_penalty != 1.0
+
+    # The temperature override of the current output state: the reasoning
+    # temperature inside a thinking block, nil (the request's) otherwise.
+    def stream_temperature = @thinking ? @reasoning_temperature : nil
 
     # Samples one token from a float32 logits buffer (one word per vocabulary
     # entry). The caller may override the temperature for a thinking block.

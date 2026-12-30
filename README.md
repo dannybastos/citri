@@ -171,12 +171,18 @@ sequences for both the local `ggml-org/Inkling-2-Mini-GGUF` IQ4_NL file and the 
 IQ3_S build (top-20 overlap 19–20; relative L2 differences are consistent with llama.cpp's
 Q8 activation quantization in its matvec).
 
-Current limitations (before the optimized-kernel/DSpark/vision phases): decode is still
-scalar (about 16 tok/s on the R9700) with per-token prefill (~24–29 tok/s) and no batched
-prefill or cooperative-matrix kernels yet; prompt/session caching (`/slots` save/restore
-and prefix reuse) is not yet wired into the core cache; DSpark speculative decoding,
-vision (`--mmproj`) and quantized KV for 1M-token contexts on the R9700 are planned for
-the next phase.
+Session state is served by the core prompt cache: prompts that share a prefix reuse the
+global K/V and the conv/sliding-window state of their checkpoints, and
+`POST /slots/0?action=save|restore` writes and reads a session file. A checkpoint holds
+the 40 sliding-window K/V rings and the short-conv history (163.7 MiB), so `--cache-size`
+bounds how many are kept (default 4096 MiB).
+
+Current limitations (before the batched-prefill/optimized-kernel/DSpark/vision phases):
+decode is still scalar (about 16–19 tok/s on the R9700) with per-token prefill
+(~19–29 tok/s) and no batched prefill or cooperative-matrix kernels yet; DSpark
+speculative decoding, vision (`--mmproj`) and quantized KV for 1M-token contexts on the
+R9700 are planned for the next phase. The phases and their checklists are tracked in
+[INKLING2.md](INKLING2.md).
 
 ## Frequently Asked Questions
 

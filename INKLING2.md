@@ -20,6 +20,9 @@ mesmo esquema. Escrito em 30/12/2026. Repositório:
 - Geração/servidor/CLI integrados ao core `Citri::OpenAI`:
   template Jinja nativo, raciocínio por blocos, tool calls, sampling,
   `finish_reason`, `MemoryBudget` automático (default 262 144 tokens).
+- **Prompt/session cache** (fase F1): `PromptCache < Citri::PromptCache`
+  integrado (reuso de prefixo, checkpoints, `POST /slots` save/restore), com
+  transferência do K/V global e snapshot do estado (rings SWA + short-conv).
 - **Validado** contra `reference-logits` do llama.cpp (CPU) em dois modelos:
   `ggml-org/Inkling-2-Mini-GGUF` (IQ4_NL local) e **DASLab IQ3_S** (preset
   default), com top-1 idêntico nos 5 tokens testados.
@@ -31,6 +34,8 @@ mesmo esquema. Escrito em 30/12/2026. Repositório:
   3. `2e41a4d` — Inkling2 M1–M3: decode nativo ponta a ponta
   4. `60ece9e` — Inkling2 M4–M5: geração, F16 KV, auto-sizing, 14 quantizações
   5. `5c42038` — matvec tiled com dot inteiro, BF16/F16, router paralelo, README
+  6. `6048016` — `INKLING2.md` com o contexto da sessão e o guia de novos modelos
+  (F1) — prompt/session cache do core integrado (ver §13)
 
 ## 2. Ambiente e hardware usado
 
@@ -205,7 +210,8 @@ lib/citri/engine/qwen4/rx7900xtx/*.rb
 lib/citri/engine/inkling2/engine.rb            # entrada Citri::Engine::Inkling2
 lib/citri/engine/inkling2/rx7900xtx/
   base.rb gguf.rb model.rb template_json.rb sampling.rb chat.rb
-  models.rb memory_budget.rb weights.rb compute.rb graph.rb native.rb
+  models.rb memory_budget.rb weights.rb compute.rb graph.rb target.rb
+  prompt_cache.rb native.rb
 ext/citri/common/                              # bindings genéricos: bindings.h buffer.c compute.c weights.c
                                                # vocab.c vision.c iq-tables.c
 ext/citri/engine/qwen4/rx7900xtx/              # bindings.c (só Init), CMakeLists, extconf, shaders.mk, ...
@@ -215,7 +221,7 @@ diagnostics/jinja-render.cpp                   # renderer de template via minja 
 diagnostics/gen-inkling2-chat-fixtures.rb
 diagnostics/inkling2-logits                    # MODEL.gguf TOKENS.bin > LOGITS.f32
 test/launcher_test.rb                          # +Inkling2 e fallback
-test/inkling2_{chat,generation,gguf,sampling,tokenizer}_test.rb
+test/inkling2_{chat,generation,gguf,prompt_cache,sampling,tokenizer}_test.rb
 test/fixtures/inkling2_chat.json               # 42 fixtures geradas pelo minja
 citri-inkling2.gemspec  citri.gemspec  citri-qwen4-rx7900xtx.gemspec  Rakefile  .gitignore
 README.md                                      # seção Inkling2
@@ -321,6 +327,37 @@ caber em `0xffffffff` bytes; grupos com camada global (3 slots globais, ex. 11 e
   compila tudo para `build/inkling2/*.spv` (dependência de `common.glsl` e
   `quant_blocks.glsl`).
 
+### Prompt/session cache (F1, `target.rb` + `prompt_cache.rb`)
+
+O estado persistente por token é pequeno e vive nos grupos, então o cache do
+core (`Citri::PromptCache`) é alimentado por dois canais:
+
+- **Estado (`snapshot_state`/`restore_state`)**: tudo o que não é indexado por
+  posição — os rings SWA (40 slots × 1024 posições × 4 KiB = 160 MiB) e o
+  histórico de short-conv (48 slots × 3 fatias × 6656 canais × 4 B ≈ 3,66 MiB),
+  total **163,7 MiB por checkpoint**. Cada grupo com estado registra
+  `STATE_OUT`/`STATE_IN` (`Compute.record_state_transfers`) e mantém os ranges
+  de estado + um scratch de K/V de 1 Mi palavras (4 MiB) mapeados no staging
+  após `compact_staging`. `restore_state(nil)` zera o estado (conversa nova).
+- **K/V (`kv_bytes`/`transfer_kv`)**: só os 8 slots globais (lineares);
+  `kv_bytes(n) = 8 × n × 4096` B (32 KiB/token). `transfer_kv(n, kv,
+  stored_tokens = nil, from: 0)` copia, por slot, `(n-from) × 4 KiB` entre o
+  device e `kv` — array de 8 strings (RAM, uma por slot) ou arquivo de sessão
+  (cada slot ocupa seu prefixo inteiro em sequência, como o `SessionFile` lê).
+  A cópia usa `Compute.transfer_kv` em chunks de 4 MiB pelo scratch do grupo.
+- `Target` (`target.rb`) embrulha o `Graph` para o cache: `tokens`, `position`,
+  `step`, `prefill` (reporta progresso em blocos de 64), `snapshot`, `rewind`.
+- `PromptCache` (`prompt_cache.rb`): `bind` cria o `Graph` preguiçosamente e
+  um `Target` novo com estado zerado; `prefill_segment` usa `Target#prefill`;
+  `decode` faz o passo do último token do prompt e o loop de sampling (parando
+  em EOG/model_end), respeitando o `reasoning_temperature` via
+  `Sampling#thinking`/`stream_temperature`; `fingerprint` (modelo + tamanho do
+  estado) habilita `/slots` save/restore; `release_device` solta o `Target` sem
+  descarregar os pesos (o estado é zerado no próximo `bind`).
+- Estado observado: K/V de sessão para 960 tokens ≈ 31 MB; arquivo `/slots`
+  com 1 checkpoint ≈ 375 MB (2 × 163,7 MiB de estado + K/V). `--cache-size`
+  (default 4096 MiB) limita os checkpoints guardados em RAM/arquivo.
+
 ## 7. Engine Ruby e contrato com o core
 
 - `RX7900XTX#initialize`: opções (`-m/--model`, `--context-size`, `--gpu`,
@@ -328,24 +365,28 @@ caber em `0xffffffff` bytes; grupos com camada global (3 slots globais, ex. 11 e
   `--reasoning-temperature`, `--top-p/k/min-p`, `--presence/repetition-penalty`,
   `--cache-*`), resolve preset via `Models.resolve` (HFCache; arquivos únicos,
   sem shard/ngram), valida `Model`, calcula contexto em `MemoryBudget.resolve`,
-  abre `Vocab.open` (llama.cpp) e guarda `@special_ids`.
+  abre `Vocab.open` (llama.cpp), guarda `@special_ids` e cria o
+  `PromptCache` (`sessions`/`storage`/`ram_mib` de `--cache-*`).
 - `prepare(request)` (chat ou completions): renderiza `Chat#prompt(sampling)`,
   rejeita imagens na v1, tokeniza com `Vocab.tokens(@vocab, text, true, false)`
   (`parse_special=true`, sem BOS), valida `ids.size <= context_size`; devolve
   `Prepared(ids, sampling, conversation, images)` com `prompt_tokens`.
-- `complete(prepared, request, limit, timings)`: `graph.reset_state!`, processa
-  os ids do prompt chamando `Graph#decode_token(id, pos)` (logits F32
-  little-endian de 200 058 floats), faz sampling por token
-  (`Sampling#sample_logits`, greedy/top-k/top-p/min-p/penalties/temp de
-  raciocínio), interpreta os tokens de controle (`header/think/text/tool_json/end/
-  model_end`) emitindo `:reasoning_content`, `:content` e `:tool_calls` via
-  `Citri::OpenAI::Output` (stops/UTF-8), respeita `limit`, devolve
-  `[reason, cached=0]`.
-- `graph` é criado preguiçosamente (`Graph.new(@model, capacity: @context_size,
-  gpu_index: @gpu_index)`); `close` libera Graph e Vocab.
+- `complete(prepared, request, limit, timings)`: delega prefill/sampling/loop ao
+  `@cache.generate(ids, limit, sampling:, seed:, reuse:, key:, timings:)` e, no
+  bloco de tokens gerados, interpreta os tokens de controle (`header/think/
+  text/tool_json/end`) emitindo `:reasoning_content`, `:content` e
+  `:tool_calls` via `Citri::OpenAI::Output` (stops/UTF-8), alternando
+  `sampling.thinking` (o decode usa `Sampling#stream_temperature` ⇒
+  `reasoning_temperature` dentro do bloco de raciocínio); devolve
+  `[reason, @cache.cached_tokens]`.
+- O `Graph` é criado preguiçosamente pelo `PromptCache#bind` (`Graph.new(@model,
+  capacity: @context_size, gpu_index: @gpu_index)`) e reutilizado entre
+  requests; `close` fecha o cache (Graph incluído) e o Vocab.
 - `properties`: `modalities.vision=false`, `chat_template` do GGUF,
   `chat_template_caps.reasoning_effort_levels`, defaults de geração.
-- `prompt_cache` ainda `nil` (ver limitações).
+- `prompt_cache` devolve o `PromptCache` (o `fingerprint` habilita `POST
+  /slots/0?action=save|restore`); `known_tokens`/`text:`/`offset:` ainda não
+  são usados pelo engine (como no Qwen4).
 - `Models`: presets map para
   `Inkling-2-Mini-GSQ-RCO-{IQ3_S,IQ3_XXS,Q2_K_XL,IQ2_S}.gguf` no repo
   `ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF`; constantes `MMPROJ`, `DRAFT`
@@ -371,7 +412,9 @@ for f in test/inkling2_*_test.rb test/launcher_test.rb; do RUBYLIB=lib ruby "$f"
 CITRI_INKLING2_MODEL=~/iaModels/citron/Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf \
   RUBYLIB=lib ruby test/inkling2_tokenizer_test.rb
 ```
-- Passam: chat (42 fixtures, 88 asserts), generation (5 runs/27), gguf (sintético
+- Passam: chat (42 fixtures, 88 asserts), generation (5 runs/26), prompt_cache
+  (6 runs/273: reuso de prefixo, sessões, snapshot/rewind do conv, K/V em RAM e
+  arquivo, `/slots`, estado limpo após `release_device`), gguf (sintético
   + real opcional), sampling, tokenizer (com `CITRI_INKLING2_MODEL`), launcher,
   native, server, etc.
 - **Falha pré-existente** (também em worktree limpo no HEAD original):
@@ -408,6 +451,20 @@ echo "The capital of France is" | ruby -Ilib bin/citri -e Inkling2 \
   --context-size 128 --reasoning high --temperature 0 --max-output-tokens 64
 ```
   → raciocínio em stderr e `Paris.` em stdout; `reason=stop` via EOG.
+- Cache (F1), validado no R9700 com o IQ3_S (`build/gen-cache-check{,2,3,4}.rb`):
+  - frio = caminho direto `Graph#decode_token` token a token (5 tokens idênticos);
+  - quente: `cached_tokens = 4` (de 5) e tokens idênticos;
+  - prompt irmão (prefixo comum até o checkpoint): `cached = 4`, saída idêntica
+    a um cache novo;
+  - 960 tokens: prefill 49,8 s (19,3 tok/s), irmão restaurado do checkpoint em
+    0,53 s; `save_session` 0,19 s / 375 MB e `restore_session` 0,14 s com
+    continuação idêntica;
+  - troca de conversa no mesmo slot (park/resume): `cached = 4` e saída
+    idêntica ao cache novo;
+  - `Graph.new` em `max_capacity=306171` cria em 6,7 s com `state_bytes =
+    163,7 MiB` e `kv_bytes(1) = 32768`;
+  - servidor: `POST /slots/0?action=save|restore` 200 (216 ms / 194 ms) e
+    request seguinte com `cache_n = 19` de 20 tokens do prompt.
 - Template fixtures: compilar `diagnostics/jinja-render.cpp` (linkando
   `common/jinja/*.cpp`, `common/unicode.cpp`, `common/json.cpp` e stub
   `ggml_abort`) para `build/jinja-render`, depois
@@ -477,10 +534,13 @@ echo "The capital of France is" | ruby -Ilib bin/citri -e Inkling2 \
 
 ## 10. Limitações e próximos passos
 
-- **Prompt/session cache**: `@cache` é `nil`; `/slots` save/restore retorna 501
-  e cada requisição recalcula o prompt inteiro. Falta integrar o
-  `Citri::PromptCache` do core (ou um cache próprio) com transferência de
-  KV+conv state; hoje só não há reuso de prefixo.
+O plano de trabalho detalhado (com checklist por fase) está na **§13**.
+
+- **Prompt/session cache**: **F1 feito** (§6/§13). O cache do core está
+  integrado (reuso de prefixo, checkpoints, `/slots`); cada checkpoint custa
+  163,7 MiB (rings SWA 160 MiB + conv 3,7 MiB), então `--cache-size` limita
+  quantos cabem. Falta só `known_tokens`/`text:` (tokenização incremental de
+  prompt) e multi-slot (`resident_sessions > 1`, F7).
 - **Performance**: shaders escalares; alvo é reusar WMMA/cooperative matrix
   (RDNA3/RDNA4), batch de prefill (matmul em lote e atenção em lote) e fundir
   operações para reduzir ~3000 dispatches/token; quant types que não sejam
@@ -575,3 +635,143 @@ Fluxo usado com sucesso para o Inkling2 (adapte para outro GGUF):
   `rdna4-port-analysis.md`, `benchmark.md`, `deps/llama.cpp`, `ext/citri/common`,
   `lib/citri/engine/qwen4/` (outro motor como exemplo), `lib/citri/prompt_cache.rb`
   (base para a fase de cache de sessões do core).
+
+## 13. Fases de evolução (checklist)
+
+Plano de trabalho em fases fechadas, cada uma com validação própria. Marque as
+tarefas conforme avançam e mantenha este documento sincronizado com o código
+(cada fase termina com um commit que atualiza esta seção). Ordem e
+dependências:
+
+`F1 → F2 → F3 → F4 → F5 → F6 → F7`
+
+- **F1** é contida e destrava o servidor (`/slots`, reuso de prefixo).
+- **F2** é o maior ganho de UX (prefill) e a base do DSpark (F5).
+- **F3** acelera tudo o que vem depois, inclusive o prefill em lote.
+- **F4** libera VRAM (KV menor) para draft/visão e habilita 1M no R9700.
+- **F5** depende de F2 (linhas em lote) e idealmente de F4.
+- **F6** (visão) precisa de F2 para injetar embeddings no prefill.
+- **F7** fecha o produto (multi-slot, docs, gem, ops — ops por último, a pedido).
+
+### F1 — Prompt/session cache (core `Citri::PromptCache`) — concluída
+
+Hoje: `@cache = nil` em `engine.rb`; `/slots` save/restore devolve 501 e cada
+requisição reprocessa o prompt inteiro. O core `Citri::PromptCache` já existe
+(usado pelo Qwen4); o alvo precisa expor `position`, `tokens`, `kv_bytes(n)`,
+`transfer_kv(n, kv, stored_tokens = nil, from: 0)`, `state_bytes`, `snapshot`
+e `rewind(position, state)`.
+
+- [x] `Group`: registrar os ranges de estado (rings SWA + short-conv) e o
+      scratch de K/V no `compact_staging` e gravar as schedules
+      `STATE_OUT`/`STATE_IN` (`Compute.record_state_transfers`)
+- [x] `Group`: `read_state`/`write_state` (ler/escrever os ranges de estado no
+      staging mapeado)
+- [x] `Graph`: `state_bytes` (163,7 MiB = rings SWA 160 MiB + conv 3,66 MiB),
+      `snapshot_state`, `restore_state` (estado de short-conv dos 48 slots e
+      rings SWA dos 40 slots)
+- [x] `Graph`: `kv_bytes(n)` = 8 slots globais × n × 4096 B; `transfer_kv` com
+      `from:` para RAM (array de 8 strings) e arquivo de sessão (fd/io), em
+      chunks de 4 MiB pelo scratch do grupo
+- [x] `Target` (novo `rx7900xtx/target.rb`): `position`, `tokens`, `step`,
+      `prefill`, `snapshot`, `rewind` sobre o `Graph`
+- [x] `PromptCache < Citri::PromptCache` (novo `rx7900xtx/prompt_cache.rb`):
+      `bind`, `allocate`, `prefill_segment`, `decode`, `fingerprint`,
+      `release_device` (o `Graph` fica carregado; estado zerado no próximo
+      `bind`)
+- [x] `engine.rb`: `@cache = PromptCache.new(...)` com `cache-sessions`,
+      `cache-storage`, `cache-size`; `complete` via `@cache.generate`;
+      `prompt_cache` devolve `@cache`; `close` fecha o cache
+- [x] `Sampling`: `thinking`/`stream_temperature` — `reasoning_temperature`
+      aplicada pelo `decode` enquanto o stream está em `<|content_thinking|>`
+- [x] Testes: `test/inkling2_prompt_cache_test.rb` (6 runs/273 asserts: reuso de
+      prefixo, troca de sessão, snapshot/rewind de conv, K/V em RAM e arquivo,
+      `/slots`, estado limpo após `release_device`) e
+      `test/inkling2_generation_test.rb` com o `PromptCache` real sobre um grafo
+      falso
+- [x] Validação no R9700 (`build/gen-cache-check{,2,3,4}.rb`): frio = direto,
+      quente/irmão/park-resume idênticos, `/slots` save/restore 200 e
+      `cache_n = 19/20` no request seguinte; `Graph` em `max_capacity=306171`
+      cria em 6,7 s (ver §8)
+- [ ] (extra) `known_tokens`/`text:`/`offset:` para tokenização incremental do
+      prompt e `begin_snapshot` (snapshot assíncrono) — opcional, fica para F2/F7
+
+### F2 — Prefill em lote
+
+Hoje: `complete` processa o prompt token a token (`decode_token`), ~24–29 tok/s:
+um prompt de 4k leva ~2,5 min. Alvo: 10–50× no prefill e base multi-linha para
+a verificação do DSpark.
+
+- [ ] kernels de matvec em lote (rows × pesos) reutilizando
+      `quant_matvec_tiled`/`f32matvec_tiled` com stride de linha
+- [ ] `rmsnorm`, `l2clip`, `conv`, `sigmoid_mul`, `softcap`, `mix`,
+      `control_apply`, `router_topk`, `situ` em lote
+- [ ] atenção em lote (`attn_scores`/`attn_softmax`/`attn_values`/`kv_store`):
+      global sobre o prompt inteiro, SWA por linha, sink/rel-bias por linha
+- [ ] `Graph`/`Group`: schedule `PREFILL` subtipo 2^n (`Compute::Mode.prefill(rows)`)
+      e `Target#prefill` em lotes de `prefill_batch`
+- [ ] `MemoryBudget.prefill_batch` (potência de dois, por VRAM) e
+      `CITRI_PREFILL_BATCH` para respeitar o `queue_preemption_timeout_ms`
+- [ ] paridade de logits lote × token a token (`reference-logits`) e benchmark
+
+### F3 — Otimização de kernels (decode + prefill)
+
+Hoje: ~16–18 tok/s, ~3000 dispatches/token, 12 dos 14 tipos GGUF ainda em
+caminho escalar F32, ~9 KiB copiados host↔device por grupo × 12 × 5.
+
+- [ ] caminho inteiro (`dotPacked4x8`/`dp4a`) + ativação Q8_0 para IQ1/IQ2/IQ3/
+      Q2_0/Q4_K/Q5_K/Q6_K/IQ4_XS
+- [ ] cooperative matrix/WMMA (gfx11/gfx12) para `quant_matvec(_tiled)` e
+      `f32matvec(_tiled)` (reusar padrão `build/rdna4/` e `CITRON_FORCE_SCALAR`)
+- [ ] fusões para cortar dispatches (`rmsnorm+matvec`, `add_scaled`,
+      `sigmoid_mul+quantize_x`, `router_topk+situ`, ...)
+- [ ] atenção tiled/flash-like para contexto longo (hoje O(n_keys) por head)
+- [ ] reduzir as cópias host↔device por token (`bank`/`passout`/`hidden`),
+      encadeando grupos com `Compute.link` onde o layout permitir
+- [ ] perfil por op (`build/bench-ops.rb`) e ganho documentado no §8
+
+### F4 — KV Q8_0 + rotação Hadamard (1M no R9700)
+
+Hoje: KV F16 (32 KiB/token nos 8 globais); máx. ~675k no R9700 32 GiB, ~413k
+em 24 GiB, default 262k.
+
+- [ ] `kv_store`/`attn_scores`/`attn_values` para KV Q8_0
+- [ ] rotação (Hadamard) nas camadas globais para domar outliers
+- [ ] `MemoryBudget` por tipo de KV + opção `--kv-type` (ou automático por VRAM)
+- [ ] `transfer_kv`/`kv_bytes` cientes do tipo de KV (bytes por posição mudam)
+- [ ] validação com `cp.type_k/v=Q8_0` do `reference-logits`
+
+### F5 — DSpark (draft especulativo)
+
+No llama.cpp é `common_speculative_impl_draft_dspark`: GGUF
+`dspark-Inkling-2-Mini-Q8_0.gguf` (conversão de `mtp.safetensors` com
+`--dspark`), variante DFLASH *anchor-first*, cabeça de confiança
+(`--spec-draft-p-min`) e estado de contexto do alvo lido de `h_nextn`
+(`dflash.has_markov_context`=true: estado `f_rnn` da última linha de cada
+sequência, `ctx_rows = block_size + 1`).
+
+- [ ] loader do GGUF DSpark (`metadados dflash.*`, `dspark-*.gguf`) em `Models`
+- [ ] grafo do draft: bloco anchor-first, Markov head, cabeça de confiança
+- [ ] captura dos estados do alvo por posição (o equivalente do `h_nextn`)
+- [ ] verificação em lote no alvo (width 2/4/8) + aceite/rejeição
+- [ ] opções `--draft`/`--disable-draft` e `Timings#record_drafts`
+
+### F6 — Visão (`--mmproj`, mtmd)
+
+Hoje: `properties.modalities.vision=false` e `prepare` rejeita imagens;
+`ext/citri/common/vision.c` e `Models::MMPROJ` já existem.
+
+- [ ] abrir o mmproj (`mmproj-Inkling-2-Mini-BF16.gguf`) e o encoder mtmd
+- [ ] `prepare`: trocar `<|content_image|>` pelos embeddings/tokens da imagem
+- [ ] injeção dos embeddings no prefill (depende de F2)
+- [ ] `properties.modalities.vision`, `--mmproj`, respostas com imagem
+- [ ] testes (chat com imagem, rejeição sem `--mmproj`)
+
+### F7 — Multi-slot, docs, release e ops (ops por último)
+
+- [ ] `resident_sessions > 1` (`slot:` em todas as chamadas, `parallel`)
+- [ ] `Inkling2` no wiki/README principal do Citri
+- [ ] `rake gem` e publicação da gem `citri-inkling2`
+- [ ] corrigir/pular a falha pré-existente de `test/engine_prompt_cache_test.rb`
+      (Qwen4) para o `rake test` voltar a passar
+- [ ] `~/iaEngines/ops/citri-ops`: `serve-inkling2.sh`, `build-inkling2.sh`,
+      `stop.sh`, `smoke.sh` (depende de autorização para escrever fora do repo)

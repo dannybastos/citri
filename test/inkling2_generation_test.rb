@@ -12,17 +12,21 @@ class Inkling2GenerationTest < Minitest::Test
   end
 
   class FakeGraph
-    attr_reader :calls, :resets
+    attr_reader :calls
     def initialize(script, prompt_len:, vocab: 64)
       @script = script
       @vocab = vocab
       @prompt_len = prompt_len
       @index = 0
       @calls = []
-      @resets = 0
     end
 
-    def reset_state! = @resets += 1
+    # The prompt cache's view: this fake has no state to save.
+    def state_bytes = 0
+    def snapshot_state = []
+    def restore_state(_parts) = nil
+    def kv_bytes(n) = 0
+    def transfer_kv(*) = nil
 
     def decode_token(id, pos)
       call = @calls.size
@@ -37,17 +41,20 @@ class Inkling2GenerationTest < Minitest::Test
   end
 
   def build_engine(script, prompt_len: 1, vocab: 64)
-    engine = Q.allocate
-    engine.instance_variable_set(:@model, Struct.new(:vocab_size_unpadded).new(vocab))
-    engine.instance_variable_set(:@vocab, Object.new)
-    engine.instance_variable_set(:@default_seed, 1)
-    engine.instance_variable_set(:@special_ids, {
+    model = Struct.new(:vocab_size_unpadded).new(vocab)
+    special_ids = {
       '<|message_model|>' => 10, '<|content_thinking|>' => 11, '<|content_text|>' => 12,
       '<|content_invoke_tool_json|>' => 13, '<|end_message|>' => 14,
       '<|content_model_end_sampling|>' => 15
-    })
+    }
     graph = FakeGraph.new(script, prompt_len: prompt_len, vocab: vocab)
-    engine.define_singleton_method(:graph) { graph }
+    cache = Q::PromptCache.new(model, Object.new, 1024, special_ids: special_ids, graph: graph)
+    engine = Q.allocate
+    engine.instance_variable_set(:@model, model)
+    engine.instance_variable_set(:@vocab, Object.new)
+    engine.instance_variable_set(:@default_seed, 1)
+    engine.instance_variable_set(:@special_ids, special_ids)
+    engine.instance_variable_set(:@cache, cache)
     [engine, graph]
   end
 
@@ -75,7 +82,6 @@ class Inkling2GenerationTest < Minitest::Test
       assert_equal 'stop', reason
       assert_equal 0, cached
     end
-    assert_equal 1, graph.resets
     assert_equal [[5, 0], [6, 1], [10, 2], [11, 3], [20, 4], [21, 5], [14, 6], [10, 7], [12, 8], [30, 9], [14, 10]],
                  graph.calls
     reasoning = events.select { |field, _| field == :reasoning_content }.map(&:last).join

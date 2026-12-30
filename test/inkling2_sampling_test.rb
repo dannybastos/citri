@@ -54,4 +54,14 @@ class Inkling2SamplingTest < Minitest::Test
     refute_predicate Q::Sampling.new(reasoning: 'none'), :penalties?
     assert_predicate Q::Sampling.new(reasoning: 'none', temperature: 0), :greedy?
   end
+
+  def test_reasoning_temperature_follows_the_output_state
+    sampling = Q::Sampling.new(reasoning: 'high', temperature: 0.2, reasoning_temperature: 1.5)
+    assert_nil sampling.stream_temperature
+    sampling.thinking = true
+    assert_equal 1.5, sampling.stream_temperature
+    sampling.thinking = false
+    assert_nil sampling.stream_temperature
+    assert_nil Q::Sampling.new(reasoning: 'high', temperature: 0.2).tap { |s| s.thinking = true }.stream_temperature
+  end
 end

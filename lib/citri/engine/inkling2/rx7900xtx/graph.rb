@@ -25,6 +25,9 @@ class Citri::Engine::Inkling2::RX7900XTX
     N_KV = N_HEAD_KV * HEAD_DIM
     N_CONV = 4
     STATE_STRIDE = 6656
+    # Host staging bounce buffer for K/V transfers (session cache), per group
+    # with global-attention slots.
+    KV_SCRATCH_WORDS = 1 << 20
     RING = 1024
     N_REL = 16
     N_EXPERT = 128
@@ -74,7 +77,7 @@ class Citri::Engine::Inkling2::RX7900XTX
     # A set of physical layers sharing one Vulkan context/arena. Core groups
     # record one schedule per loop pass; other groups record only mode 0.
     class Group
-      attr_reader :bytes, :modes, :ctx
+      attr_reader :bytes, :modes, :ctx, :state_ranges, :global_kv, :kv_scratch
 
       def initialize(model, layers:, initial_blocks:, pass_slots:, capacity:, gpu_index: nil, head: false, parent: nil)
         @model = model
@@ -151,6 +154,22 @@ class Citri::Engine::Inkling2::RX7900XTX
         run(3) if @schedules.key?(3)
       end
 
+      # The state ranges read from the host staging buffer after a STATE_OUT
+      # run, one string per range.
+      def read_state
+        @state_ranges.map { |offset, words| Compute.read(@ctx, offset, words * 4) }
+      end
+
+      # Writes the parts (nil: zeros) into the host staging buffer, for a
+      # STATE_IN run.
+      def write_state(parts)
+        @state_ranges.each_with_index do |(offset, words), i|
+          Compute.write(@ctx, offset, parts ? parts.fetch(i) : "\0" * (words * 4))
+        end
+      end
+
+      def kv_base(slot) = @kv_base.fetch(slot)
+
       def close
         return unless @ctx
         Compute.free(@ctx)
@@ -201,17 +220,24 @@ class Citri::Engine::Inkling2::RX7900XTX
 
       def allocate_state
         unless @head
+          @global_kv = {}
           @pass_slots.flatten.uniq.each do |slot|
             swa = @model.swa_slot?(slot)
             cap = swa ? RING : @capacity
             @kv_base[slot] = alloc_words(cap * N_KV)
             @kv_ring[slot] = swa ? RING : 0
             @kv_cap[slot] = cap
+            @global_kv[slot] = @kv_base[slot] unless swa
+            # The sliding-window K/V is a ring read by position, so its content
+            # at a checkpoint travels with the conv state; the global K/V is
+            # the prompt cache's K/V, transferred by position.
+            @state_ranges << [@kv_base[slot], cap * N_KV] if swa
             @conv_base[slot] = alloc_words(3 * STATE_STRIDE)
             @state_ranges << [@conv_base[slot], 3 * STATE_STRIDE]
           end
           max_cap = @kv_cap.values.max || 0
           @scratch_offset = max_cap.positive? ? alloc_words(N_HEAD * max_cap) : 0
+          @kv_scratch = [alloc_words(KV_SCRATCH_WORDS), KV_SCRATCH_WORDS] if @global_kv.any?
         end
       end
 
@@ -511,14 +537,17 @@ class Citri::Engine::Inkling2::RX7900XTX
 
       def zero_state
         buffer = Compute.mapped(@ctx)
-        zeros = "\0" * (3 * STATE_STRIDE * 4)
-        @state_ranges.each { |offset, words| buffer[offset * 4, words * 4] = zeros }
+        @state_ranges.each { |offset, words| buffer[offset * 4, words * 4] = "\0" * (words * 4) }
       end
 
       def upload_and_record
         Compute.check(Compute.upload(@ctx))
         capture_ranges = @capture_marks.values.map { |_, off, words| [off * 4, words * 4] }.uniq
-        ranges = (@input_ranges + [@output_range] + capture_ranges).sort_by(&:first)
+        # The prompt cache copies the conv state and the K/V through the host
+        # staging buffer, so those ranges stay mapped after compact_staging.
+        extra = @state_ranges.map { |off, words| [off * 4, words * 4] }
+        extra << [@kv_scratch[0] * 4, @kv_scratch[1] * 4] if @kv_scratch
+        ranges = (@input_ranges + [@output_range] + capture_ranges + extra).sort_by(&:first)
         Compute.check(Compute.compact_staging(@ctx, ranges.flatten.pack('Q*'), ranges.size))
         @schedules.keys.sort.each do |mode|
           if mode == 3
@@ -531,6 +560,7 @@ class Citri::Engine::Inkling2::RX7900XTX
             record_schedule(mode, @schedules.fetch(mode))
           end
         end
+        Compute.record_state_transfers(@ctx, @state_ranges) if @state_ranges.any?
       end
 
       def record_schedule(mode, s)
@@ -587,12 +617,68 @@ class Citri::Engine::Inkling2::RX7900XTX
       @groups = [@pre_a, @pre_b, @core_a1, @core_a2, @core_a3, @core_b1, @core_b2, @core_b3,
                  @suffix1, @suffix2, @suffix3, @head]
       @last_segments = {}
+      # The groups holding prompt-cache state (all but the head) and the global
+      # attention slots, in slot order.
+      @state_groups = @groups.select { |g| g.state_ranges.any? }
+      @global_kv_slots = @state_groups.flat_map { |g| g.global_kv.keys.map { |slot| [g, slot] } }
+      @global_kv_slots.sort_by! { |_, slot| slot }
     end
 
     def bits(value) = Graph.bits(value)
 
     def reset_state!
       @groups.each(&:reset_state!)
+    end
+
+    # Bytes of the state that a checkpoint saves: the sliding-window K/V rings
+    # (40 slots × 1024 positions × 4 KiB = 160 MiB) and the short-conv history
+    # of all 48 slots (3 slices of 6656 channels each).
+    def state_bytes = @state_groups.sum { |g| g.state_ranges.sum { |_, words| words * 4 } }
+
+    # Copies the state to host staging and reads it back, one string per range.
+    def snapshot_state
+      Compute.check(Compute.run_chain(@state_groups.map(&:ctx), @state_groups.size, Compute::Mode::STATE_OUT))
+      @state_groups.flat_map(&:read_state)
+    end
+
+    # Writes the parts (nil: zeros) and copies them to the device.
+    def restore_state(parts)
+      index = 0
+      @state_groups.each do |group|
+        count = group.state_ranges.size
+        group.write_state(parts && parts[index, count])
+        index += count
+      end
+      Compute.check(Compute.run_chain(@state_groups.map(&:ctx), @state_groups.size, Compute::Mode::STATE_IN))
+    end
+
+    # Bytes of the global-attention K/V that positions from...n occupy: one
+    # 4 KiB F16 row per token per global slot (8 slots = 32 KiB per token).
+    def kv_bytes(n) = @global_kv_slots.size * n * N_KV * 4
+
+    # Copies the global-attention K/V of positions from...n between the device
+    # and kv: an array of strings (one per global slot, appended when reading)
+    # or a session file, which holds each slot's whole prefix one after the
+    # other. with stored_tokens, kv is written to the device.
+    def transfer_kv(n, kv, stored_tokens = nil, from: 0)
+      return if n <= from
+      upload = !stored_tokens.nil?
+      file = kv.is_a?(File)
+      stride = N_KV * 4
+      count = n - from
+      @global_kv_slots.each_with_index do |(group, slot), i|
+        device = (group.kv_base(slot) + from * N_KV) * 4
+        scratch, words = group.kv_scratch
+        if file
+          Compute.transfer_kv(group.ctx, device, scratch * 4, words * 4, count * stride, kv.fileno,
+                              i * n * stride + from * stride, upload)
+        elsif upload
+          Compute.transfer_kv(group.ctx, device, scratch * 4, words * 4, count * stride, kv.fetch(i), nil, true)
+        else
+          kv << Compute.transfer_kv(group.ctx, device, scratch * 4, words * 4, count * stride, nil, nil, false)
+        end
+      end
+      nil
     end
 
     def tau_bits(pos)

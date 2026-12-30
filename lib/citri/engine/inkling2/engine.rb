@@ -7,6 +7,7 @@ require_relative 'rx7900xtx/chat'
 require_relative 'rx7900xtx/models'
 require_relative 'rx7900xtx/memory_budget'
 require_relative 'rx7900xtx/graph'
+require_relative 'rx7900xtx/prompt_cache'
 require_relative 'rx7900xtx/native'
 require 'citri/open_ai'
 require 'citri/hf_cache'
@@ -69,8 +70,8 @@ class Citri::Engine::Inkling2::RX7900XTX
     @vocab = Vocab.open(model_path)
     @specials = Vocab.specials(@vocab)
     @special_ids = @specials.to_h { |id, text, _| [text, id] }
-    @cache = nil
-    @graph = nil
+    @cache = PromptCache.new(@model, @vocab, @context_size, special_ids: @special_ids, gpu_index: gpu_index,
+                             sessions: sessions, ram_mib: budget, storage: storage)
   end
 
   def properties
@@ -112,40 +113,21 @@ class Citri::Engine::Inkling2::RX7900XTX
     Prepared.new(ids: ids, sampling: sampling, conversation: conversation, images: {})
   end
 
-  def graph
-    @graph ||= Graph.new(@model, capacity: @context_size, gpu_index: @gpu_index)
-  end
-
   def complete(prepared, request, limit, timings)
     return ['length', 0] if limit && limit <= 0
-    engine_graph = graph
-    engine_graph.reset_state!
     ids = prepared.ids
     sampling = prepared.sampling
     conversation = prepared.conversation
-    rng = Random.new(request.seed || @default_seed || Random.new_seed)
-    history = sampling.penalties? ? ids.last(Sampling::HISTORY + 1)[0...-1] : nil
-    timings.start_prompt(ids.size, 0)
-    logits = nil
-    pos = 0
-    ids.each do |id|
-      logits = engine_graph.decode_token(id, pos)
-      pos += 1
-    end
-    timings.finish_prompt
-
     header_id = @special_ids['<|message_model|>']
     think_id = @special_ids['<|content_thinking|>']
     text_id = @special_ids['<|content_text|>']
     tool_id = @special_ids['<|content_invoke_tool_json|>']
     end_id = @special_ids['<|end_message|>']
-    model_end_id = @special_ids['<|content_model_end_sampling|>']
     state = :between
     field = nil
     output = nil
     tool_bytes = nil
     calls = 0
-    generated = 0
     flush = lambda do
       output&.finish
       output = nil
@@ -156,28 +138,25 @@ class Citri::Engine::Inkling2::RX7900XTX
       output = Citri::OpenAI::Output.new(request.stops) { |piece| yield field, piece }
     end
     catch(:stop) do
-      loop do
-        override = state == :thinking ? sampling.reasoning_temperature : nil
-        id = sampling.sample_logits(logits, vocab: @model.vocab_size_unpadded, rng: rng, history: history,
-                                    temperature: override)
-        timings.record_token
-        generated += 1
-        history = (history + [id]).last(Sampling::HISTORY) if history
-        if id == model_end_id || Vocab.eog?(@vocab, id)
-          throw :stop
-        elsif id == header_id
+      @cache.generate(ids, limit, sampling: sampling, seed: request.seed, reuse: request.reuse, key: request.cache_key,
+                      timings: timings) do |id|
+        if id == header_id
           state = :header_name
+          sampling.thinking = false
         elsif id == think_id
           start_output.call(:reasoning_content)
           state = :thinking
+          sampling.thinking = true
         elsif id == text_id
           start_output.call(:content)
           state = :content
+          sampling.thinking = false
         elsif id == tool_id
           flush.call
           field = nil
           tool_bytes = +''.b
           state = :tool
+          sampling.thinking = false
         elsif id == end_id
           if state == :tool && tool_bytes
             body = tool_bytes.force_encoding(Encoding::UTF_8).scrub
@@ -194,6 +173,7 @@ class Citri::Engine::Inkling2::RX7900XTX
           flush.call
           field = nil
           state = :between
+          sampling.thinking = false
         elsif state == :tool
           tool_bytes << Vocab.piece(@vocab, id)
         elsif state == :thinking || state == :content
@@ -202,30 +182,24 @@ class Citri::Engine::Inkling2::RX7900XTX
             throw :stop
           end
         end
-        if limit && generated >= limit
-          flush.call
-          throw :stop
-        end
-        logits = engine_graph.decode_token(id, pos)
-        pos += 1
       end
     end
     flush.call
-    reason = if limit && generated >= limit
+    reason = if limit && timings.predicted_n == limit
                'length'
              elsif calls.positive?
                'tool_calls'
              else
                'stop'
              end
-    [reason, 0]
+    [reason, @cache.cached_tokens]
   end
 
   def prompt_cache = @cache
 
   def close
-    @graph&.close
-    @graph = nil
+    @cache&.close
+    @cache = nil
     Vocab.close(@vocab) if @vocab
     @vocab = nil
   end
