@@ -40,9 +40,12 @@ e como reproduzir tudo. **Depois de qualquer compactação: reler `HANDOFF.md`
       `quant_matvec_list` (bit-idêntico ao caminho não fundido) e `rmsnorm_q`
       (norma + registros Q8_0 na mesma passada; −153 dispatches/token).
   13. `e4a73da` — docs da F3 (lição 19).
-  14. *(este commit)* — **F3**: `control` do loop em 3 dispatches
+  14. `06319f4` — **F3**: `control` do loop em 3 dispatches
       (`rmsnorm2.comp` + `control_gf.comp`; `CITRON_OLD_CONTROL=1` para A/B):
       2051 → 1763 dispatches/token.
+  15. *(este commit)* — **F3**: LUTs de decodificação (`IQ4_PAIR_LUT` +
+      `Q2_0_LUT` anexadas ao arena de tabelas em `graph.rb`): moe_down
+      −9%, decode 36,1 ms/token (27,7 tok/s), prefill 1,56 s (270 tok/s).
 
 ## 2. Fases: o que está pronto e o que não está
 
@@ -129,6 +132,13 @@ Feito:
   (26,5 tok/s), prefill 1,58 s (267 tok/s). `CITRON_OLD_CONTROL=1` reproduz o
   caminho antigo byte a byte (o fundido difere ~1–2 ulp no apply → 0,4% nos
   logits por flips de MoE).
+- **LUTs de decodificação** (`graph.rb` anexa 2 KiB ao arena de tabelas:
+  `IQ4_PAIR_LUT` em word 8448 e `Q2_0_LUT` em word 8704; constantes
+  `T_IQ4PAIR`/`T_Q2_0_LUT` em `quant_int.glsl`; os scripts de teste que
+  carregam `iq-tables.bin` precisam anexar as mesmas LUTs): substitui os 8
+  `iq4_levels` (~350 ops/chunk) por 4 cargas e a expansão SWAR do Q2_0 por
+  cargas; logits bit-idênticos. moe_down 72,1 → 65,4 ms/passe; decode
+  36,1 ms/token (27,7 tok/s); prefill 1,56 s (270 tok/s).
 - **Kernels pequenos**: `rmsnorm`, `mix`, `f32matvec_tiled` com 256 threads e
   `subgroupClusteredAdd` (1 barreira em vez de 6–7);
   `router_topk` com `subgroupClusteredMax`+`Min`;

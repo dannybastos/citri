@@ -601,15 +601,15 @@ echo "The capital of France is" | ruby -Ilib bin/citri -e Inkling2 \
   repetições, wall/N).
 - **Desempenho F3 (R9700, IQ3_S; baseline de F2 entre parênteses)**:
   - prefill 421 tokens (`build/gen-prefill-bench.rb`, top=1377 nos dois):
-    `batch=128` 9,35 s (50 tok/s) → **1,58 s (267 tok/s)**; `batch=16`
-    9,8 s → 2,62 s (161 tok/s);
+    `batch=128` 9,35 s (50 tok/s) → **1,56 s (270 tok/s)**; `batch=16`
+    9,8 s → 2,52 s (167 tok/s);
   - decode (`build/gen.rb`, 18 tokens, temp 0): 64,6 ms/token (15,5 tok/s) →
-    **37,8 ms/token (26,5 tok/s)**; com `CITRON_SCALAR=1` (rollback) 53,5
+    **36,1 ms/token (27,7 tok/s)**; com `CITRON_SCALAR=1` (rollback) 53,5
     ms/token;
   - perfil lote/WIDTH=16: 417,6 → **96,4 ms/run** (moe_gate_up_situ 132 → 27,
     quant_matvec_tiled 120 → 19,5, moe_down 34 → 17,4, f32matvec_tiled 37,6 →
     9,6, rmsnorm 34,7 → 8,7);
-  - perfil lote/WIDTH=128: 506 → 344 ms por passe de 128 linhas
+  - perfil lote/WIDTH=128: 506 → 334 ms por passe de 128 linhas
     (moe_gate_up_situ 110, moe_down 73, quant_matvec_list 56 +
     quant_matvec_tiled 17 (eram 138 juntos), f32matvec_tiled 25, attn_rows 22,
     moe_plan 13);
@@ -994,8 +994,8 @@ Implementado e validado no R9700 (detalhes em §6 e números em §8).
 Baseline (F2): decode 64,6 ms/token (15,5 tok/s), prefill 421 tokens 9,35 s
 (50 tok/s), lote/WIDTH=16 417,6 ms, ~2200 dispatches/passe de 128 linhas e
 ~2500/token, 12 dos 14 tipos GGUF em caminho escalar F32.
-Estado atual (ver §8): decode 37,8 ms/token (26,5 tok/s), prefill ~267 tok/s,
-lote/WIDTH=16 ~96 ms, lote/WIDTH=128 ~345 ms, 1763 dispatches/token,
+Estado atual (ver §8): decode 36,1 ms/token (27,7 tok/s), prefill ~270 tok/s,
+lote/WIDTH=16 ~96 ms, lote/WIDTH=128 ~334 ms, 1763 dispatches/token,
 13 tipos em caminho inteiro/dp4a
 (`quant_int.glsl`), projeções de atenção fundidas (`quant_matvec_list`),
 `CITRON_SCALAR=1`/`CITRON_NO_LIST=1` para A/B; logits bit-idênticos ao
@@ -1026,10 +1026,16 @@ baseline pré-fusão.
       nem `barrier()` (grade linha × slot no decode e tiles de jobs no lote).
       Passe de 128 linhas: moe_gate_up_situ 134 → 108 ms, moe_down 75 → 71 ms;
       bench: 8 jobs/expert 0,283 → 0,223 ms.
-- [ ] LUTs/reestruturação dos decodificadores IQ: o bench por tipo mostrou
-      `quant_matvec_tiled` uniforme entre tipos (0,071–0,084 ms no batch 16,
-      então Q2_0/IQ4_NL LUT não é o gargalo ali) e, na banda efetiva do MoE,
-      Q6_K 553 GB/s e Q8_0 465 GB/s contra IQ1_S 124, IQ2_XXS 166, IQ2_XS 184 —
+- [x] **LUTs de decodificação** (anexadas ao arena de tabelas em `graph.rb`):
+      `IQ4_PAIR_LUT` (1 KiB, word 8448: byte → [level(lo nibble),
+      level(hi nibble)]) troca os 8 `iq4_levels` por chunk (índice dinâmico em
+      LUT const, ~350 ops) por 4 cargas; `Q2_0_LUT` (1 KiB, word 8704: byte →
+      4 códigos Q2_0) troca a expansão SWAR (11 ops/4 elementos) por 1 carga.
+      Validação: `test-quant-int` (tipos 20/23/42 ~5e-8) e logits idênticos
+      (relL2 = 0). Ganho: `moe_down` 72,1 → 65,4 ms no passe de 128 linhas;
+      decode `gen.rb` 37,8 → 36,1 ms/token (27,7 tok/s); prefill 1,56 s
+      (270 tok/s).
+- [ ] Decodificadores IQ restantes (IQ1_S 124 GB/s, IQ2_XXS 166, IQ2_XS 184):
       as tabelas de grid (iq1s 16 KB) sofrem thrash de L1 no streaming de
       pesos; candidatos: ler o par de words do grid como 64 bits, reduzir
       `ksigns`/`negate_bytes`, ou manter a tabela em shared.

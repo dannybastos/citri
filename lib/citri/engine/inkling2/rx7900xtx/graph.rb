@@ -40,6 +40,16 @@ class Citri::Engine::Inkling2::RX7900XTX
     EPS_MIX = 1e-6
     ZERO_EXPERT_EPS = 1e-20
     MAX_BATCH = 256
+    IQ4_NL_VALUES = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113].freeze
+    # 256 entries of [level(low nibble), level(high nibble), 0, 0] bytes (word
+    # 8448 of the tables area) followed by 256 words of four Q2_0 codes per
+    # byte (word 8704).
+    IQ4_PAIR_LUT = (0...256).flat_map { |b|
+      [IQ4_NL_VALUES[b & 15] & 0xff, IQ4_NL_VALUES[b >> 4] & 0xff, 0, 0]
+    }.pack('C*').freeze
+    Q2_0_LUT = (0...256).map { |b|
+      (0..3).reduce(0) { |w, k| w | (((b >> (2 * k)) & 3) << (8 * k)) }
+    }.pack('L*').freeze
 
     def self.bits(value)
       [value].pack('e').unpack1('L<')
@@ -108,7 +118,9 @@ class Citri::Engine::Inkling2::RX7900XTX
         @max_rows = head ? 1 : max_rows
         @alt_output = alt_output && @max_rows > 1
         @words = 0
-        @tables = File.binread(File.join(ROOT, 'build/iq-tables.bin'))
+        # The IQ grids plus the 1 KiB IQ4_NL byte-pair LUT the integer chunk
+        # decoders read at word 8448 (see shaders/inkling2/quant_int.glsl).
+        @tables = File.binread(File.join(ROOT, 'build/iq-tables.bin')) + IQ4_PAIR_LUT + Q2_0_LUT
         @tables_offset = alloc_words(@tables.bytesize / 4)
         @tensors = {}
         @kv_base = {}

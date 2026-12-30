@@ -24,6 +24,23 @@ const uint T_IQ2XXS = 0u, T_IQ3S = 2048u, T_IQ3XXS = 4096u, T_IQ2S = 5120u, T_IQ
 
 uint table_word(uint byteoff) { return w[p.tables + (byteoff >> 2)]; }
 
+// IQ4_NL/XS byte-pair LUT appended after the grid tables (byte 33792 = word
+// 8448 of the tables area): T[b] byte0 = level(low nibble), byte1 = level(high
+// nibble). Replaces 8 dynamic-index iq4_levels calls (~44 ops each) per chunk
+// with 4 table loads.
+const uint T_IQ4PAIR = 8448u;
+const uint T_Q2_0_LUT = 8704u;
+void iq4_pair(uint v, out uint lo, out uint hi) {
+    uint base = p.tables + T_IQ4PAIR;
+    uint t0 = w[base + (v & 0xffu)];
+    uint t1 = w[base + ((v >> 8u) & 0xffu)];
+    uint t2 = w[base + ((v >> 16u) & 0xffu)];
+    uint t3 = w[base + (v >> 24u)];
+    lo = (t0 & 0xffu) | ((t1 & 0xffu) << 8u) | ((t2 & 0xffu) << 16u) | ((t3 & 0xffu) << 24u);
+    hi = ((t0 >> 8u) & 0xffu) | (((t1 >> 8u) & 0xffu) << 8u) |
+         (((t2 >> 8u) & 0xffu) << 16u) | (((t3 >> 8u) & 0xffu) << 24u);
+}
+
 // Negates the lanes of a packed word whose bit is set in the 4-bit nibble.
 // Grid values are at least 4, so the packed negation never carries between
 // lanes (mirrors Qwen4's compact_dot.glsl negate_bytes).
@@ -64,33 +81,26 @@ void load_chunk(uint qtype, uint base, uint c, out Chunk ch) {
         ch.c6 = u32_at(blk + 26u); ch.c7 = u32_at(blk + 30u);
     } else if (qtype == 20u) {
         ch.f = vec2(half_at(blk));
-        uint v0 = u32_at(blk + 2u), v1 = u32_at(blk + 6u), v2 = u32_at(blk + 10u), v3 = u32_at(blk + 14u);
-        ch.c0 = iq4_levels(v0 & 0x0f0f0f0fu); ch.c4 = iq4_levels((v0 >> 4u) & 0x0f0f0f0fu);
-        ch.c1 = iq4_levels(v1 & 0x0f0f0f0fu); ch.c5 = iq4_levels((v1 >> 4u) & 0x0f0f0f0fu);
-        ch.c2 = iq4_levels(v2 & 0x0f0f0f0fu); ch.c6 = iq4_levels((v2 >> 4u) & 0x0f0f0f0fu);
-        ch.c3 = iq4_levels(v3 & 0x0f0f0f0fu); ch.c7 = iq4_levels((v3 >> 4u) & 0x0f0f0f0fu);
+        iq4_pair(u32_at(blk + 2u), ch.c0, ch.c4);
+        iq4_pair(u32_at(blk + 6u), ch.c1, ch.c5);
+        iq4_pair(u32_at(blk + 10u), ch.c2, ch.c6);
+        iq4_pair(u32_at(blk + 14u), ch.c3, ch.c7);
     } else if (qtype == 42u) {
-        // Q2_0: 2-bit fields code {0..3}; the -1 offset is the bsum term.
+        // Q2_0: 2-bit fields code {0..3}; the -1 offset is the bsum term. The
+        // byte -> four packed codes LUT is appended at word 8704.
         float d = half_at(blk);
         ch.f = vec2(d);
         ch.m = d;
         uint qb = blk + 2u + 8u * lc;
-        uint b = byte_at(qb);      uint v = b * 0x01010101u;
-        ch.c0 = (v & 3u) | ((v >> 2u) & 0x300u) | ((v >> 4u) & 0x30000u) | ((v >> 6u) & 0x3000000u);
-        b = byte_at(qb + 1u); v = b * 0x01010101u;
-        ch.c1 = (v & 3u) | ((v >> 2u) & 0x300u) | ((v >> 4u) & 0x30000u) | ((v >> 6u) & 0x3000000u);
-        b = byte_at(qb + 2u); v = b * 0x01010101u;
-        ch.c2 = (v & 3u) | ((v >> 2u) & 0x300u) | ((v >> 4u) & 0x30000u) | ((v >> 6u) & 0x3000000u);
-        b = byte_at(qb + 3u); v = b * 0x01010101u;
-        ch.c3 = (v & 3u) | ((v >> 2u) & 0x300u) | ((v >> 4u) & 0x30000u) | ((v >> 6u) & 0x3000000u);
-        b = byte_at(qb + 4u); v = b * 0x01010101u;
-        ch.c4 = (v & 3u) | ((v >> 2u) & 0x300u) | ((v >> 4u) & 0x30000u) | ((v >> 6u) & 0x3000000u);
-        b = byte_at(qb + 5u); v = b * 0x01010101u;
-        ch.c5 = (v & 3u) | ((v >> 2u) & 0x300u) | ((v >> 4u) & 0x30000u) | ((v >> 6u) & 0x3000000u);
-        b = byte_at(qb + 6u); v = b * 0x01010101u;
-        ch.c6 = (v & 3u) | ((v >> 2u) & 0x300u) | ((v >> 4u) & 0x30000u) | ((v >> 6u) & 0x3000000u);
-        b = byte_at(qb + 7u); v = b * 0x01010101u;
-        ch.c7 = (v & 3u) | ((v >> 2u) & 0x300u) | ((v >> 4u) & 0x30000u) | ((v >> 6u) & 0x3000000u);
+        uint base = p.tables + T_Q2_0_LUT;
+        ch.c0 = w[base + byte_at(qb)];
+        ch.c1 = w[base + byte_at(qb + 1u)];
+        ch.c2 = w[base + byte_at(qb + 2u)];
+        ch.c3 = w[base + byte_at(qb + 3u)];
+        ch.c4 = w[base + byte_at(qb + 4u)];
+        ch.c5 = w[base + byte_at(qb + 5u)];
+        ch.c6 = w[base + byte_at(qb + 6u)];
+        ch.c7 = w[base + byte_at(qb + 7u)];
     } else if (qtype == 12u || qtype == 13u) {
         float d = half_at(blk), dmin = half_at(blk + 2u);
         ch.f = vec2(d * float(k4_scale(blk + 4u, lc)));
@@ -140,11 +150,10 @@ void load_chunk(uint qtype, uint base, uint c, out Chunk ch) {
         uint ls = (lc & 1u) == 0u ? ((sl & 15u) | ((sh << 4u) & 0x30u)) : ((sl >> 4u) | ((sh << 2u) & 0x30u));
         ch.f = vec2(d * (float(ls) - 32.0));
         uint qb = blk + 8u + 16u * lc;
-        uint v0 = u32_at(qb + 0u), v1 = u32_at(qb + 4u), v2 = u32_at(qb + 8u), v3 = u32_at(qb + 12u);
-        ch.c0 = iq4_levels(v0 & 0x0f0f0f0fu); ch.c4 = iq4_levels((v0 >> 4u) & 0x0f0f0f0fu);
-        ch.c1 = iq4_levels(v1 & 0x0f0f0f0fu); ch.c5 = iq4_levels((v1 >> 4u) & 0x0f0f0f0fu);
-        ch.c2 = iq4_levels(v2 & 0x0f0f0f0fu); ch.c6 = iq4_levels((v2 >> 4u) & 0x0f0f0f0fu);
-        ch.c3 = iq4_levels(v3 & 0x0f0f0f0fu); ch.c7 = iq4_levels((v3 >> 4u) & 0x0f0f0f0fu);
+        iq4_pair(u32_at(qb + 0u), ch.c0, ch.c4);
+        iq4_pair(u32_at(qb + 4u), ch.c1, ch.c5);
+        iq4_pair(u32_at(qb + 8u), ch.c2, ch.c6);
+        iq4_pair(u32_at(qb + 12u), ch.c3, ch.c7);
     } else if (qtype == 16u) {
         float d = half_at(blk);
         uint qb = blk + 2u + 8u * lc;
