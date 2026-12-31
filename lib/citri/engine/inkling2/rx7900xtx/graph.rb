@@ -646,7 +646,7 @@ class Citri::Engine::Inkling2::RX7900XTX
         lb = bits(@model.arch('activation.situ_linear_beta'))
         qx_norm = fast_quant?(gate_up_info) ? quantize_input(s, ffn_norm, EMBED) : 0
         decode = rows == 1 && qx_norm.positive? && fast_quant?(down_info)
-        s.emit('moe_plan', [ids, scratch[:counts], scratch[:order], jobs, rows], 1) unless decode
+        s.emit('moe_plan', [ids, scratch[:counts], scratch[:order], jobs, rows], N_EXPERT) unless decode
         order = decode ? ids : scratch[:order]
         s.emit('moe_gate_up_situ', [gate_up_info[:offset], ffn_norm, scratch[:act], N_FF, gate_up_info[:cols],
                                     QTYPE_IDS.fetch(gate_up_info[:type]), gate_up_info[:row_bytes],
