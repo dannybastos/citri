@@ -12,8 +12,8 @@ class Citri::Engine::Inkling2::RX7900XTX
   class Graph
     SHADERS = %w[
       rmsnorm f32matvec quant_matvec l2clip conv mix control_apply router_topk situ
-      kv_store attn_scores attn_softmax attn_values sigmoid_mul add_scaled softcap fill_zero quantize_x quant_matvec_tiled f32matvec_tiled
-      attn_rows f32matmul moe_plan moe_gate_up_situ moe_down moe_combine quant_matvec_list rmsnorm_q rmsnorm2 control_gf
+      kv_store sigmoid_mul add_scaled softcap fill_zero quantize_x quant_matvec_tiled f32matvec_tiled
+      attn_rows f32matmul moe_plan moe_gate_up_situ moe_down moe_combine quant_matvec_list rmsnorm_q rmsnorm2 control_gf sigmoid_mul_q
     ].freeze
     QTYPE_IDS = {
       'Q8_0' => 8, 'IQ4_NL' => 20, 'Q2_0' => 42, 'Q4_K' => 12, 'Q5_K' => 13, 'Q6_K' => 14,
@@ -396,8 +396,6 @@ class Citri::Engine::Inkling2::RX7900XTX
             @conv_base[slot] = alloc_words(3 * STATE_STRIDE)
             @state_ranges << [@conv_base[slot], 3 * STATE_STRIDE]
           end
-          max_cap = @kv_cap.values.max || 0
-          @scratch_offset = max_cap.positive? ? alloc_words(N_HEAD * max_cap) : 0
           @kv_scratch = [alloc_words(KV_SCRATCH_WORDS), KV_SCRATCH_WORDS] if @global_kv.any?
         end
       end
@@ -424,7 +422,6 @@ class Citri::Engine::Inkling2::RX7900XTX
       def build_schedule(pass, rows)
         s = Schedule.new(@temp_base)
         s.rows = rows
-        s.scratch = @scratch_offset if !@head && @scratch_offset.to_i.positive?
         s.out_offset = rows == 1 ? @output_offset : output_offset_for(pass)
         if rows == 1
           s.input_ranges = @input_names.map do |key|
@@ -772,25 +769,27 @@ class Citri::Engine::Inkling2::RX7900XTX
         ring = @kv_ring.fetch(slot)
         cap = @kv_cap.fetch(slot)
         pos = @slot_offset[:pos]
-        if rows == 1
-          s.emit('kv_store', [kv_base, kclip, vnorm, pos, ring, N_KV, 1], (N_KV + 63) / 64)
-          s.emit('attn_scores', [qclip, rclip, layer_tensor(phys, 'attn_rel_bias.weight')[:offset], sinks,
-                                 kv_base, pos, ring, N_HEAD, N_HEAD_KV, HEAD_DIM, RING, N_REL, s.scratch, cap],
-                 (N_HEAD * cap + 63) / 64)
-          s.emit('attn_softmax', [s.scratch, cap, pos, ring], N_HEAD)
-          attn_out = s.alloc(N_HEAD * HEAD_DIM)
-          s.emit('attn_values', [s.scratch, cap, kv_base, pos, ring, N_HEAD, N_HEAD_KV, HEAD_DIM, attn_out],
-                 (N_HEAD * HEAD_DIM + 63) / 64)
-        else
-          s.emit('kv_store', [kv_base, kclip, vnorm, pos, ring, N_KV, rows], (N_KV + 63) / 64)
-          attn_out = s.alloc(rows * N_HEAD * HEAD_DIM)
-          s.emit('attn_rows', [qclip, rclip, layer_tensor(phys, 'attn_rel_bias.weight')[:offset], sinks,
-                               kv_base, pos, ring, N_HEAD, N_HEAD_KV, HEAD_DIM, RING, N_REL, attn_out, rows],
-                 rows * N_HEAD)
-        end
+        # attn_rows serves the decode too (one workgroup per head, online
+        # softmax): one dispatch instead of attn_scores/softmax/values and no
+        # scores scratch traffic.
+        s.emit('kv_store', [kv_base, kclip, vnorm, pos, ring, N_KV, rows], (N_KV + 63) / 64)
+        attn_out = s.alloc(rows * N_HEAD * HEAD_DIM)
+        s.emit('attn_rows', [qclip, rclip, layer_tensor(phys, 'attn_rel_bias.weight')[:offset], sinks,
+                             kv_base, pos, ring, N_HEAD, N_HEAD_KV, HEAD_DIM, RING, N_REL, attn_out, rows],
+               rows * N_HEAD)
         gated = s.alloc(rows * N_HEAD * HEAD_DIM)
-        s.emit('sigmoid_mul', [attn_out, gate_proj, gated, rows * N_HEAD * HEAD_DIM], (rows * N_HEAD * HEAD_DIM + 63) / 64)
-        wo = matvec(s, layer_tensor(phys, 'attn_output.weight'), gated, rows: EMBED)
+        attn_out_info = layer_tensor(phys, 'attn_output.weight')
+        if fast_quant?(attn_out_info)
+          qx_blocks = (N_HEAD * HEAD_DIM) / 32
+          qx = s.alloc(rows * qx_blocks * 10)
+          s.emit('sigmoid_mul_q', [attn_out, gate_proj, gated, qx, qx_blocks, rows],
+                 (rows * qx_blocks + 63) / 64)
+          s.qx_cache[gated] = qx
+        else
+          s.emit('sigmoid_mul', [attn_out, gate_proj, gated, rows * N_HEAD * HEAD_DIM],
+                 (rows * N_HEAD * HEAD_DIM + 63) / 64)
+        end
+        wo = matvec(s, attn_out_info, gated, rows: EMBED)
         attn_conv = conv(s, wo, layer_tensor(phys, 'attn_post_conv.weight'), slot, ch_offset: 2 * N_KV,
                          channels: EMBED, inv: INV5)
         s.marks["attn_out-#{slot}"] = [attn_conv, EMBED] if rows == 1

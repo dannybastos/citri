@@ -995,7 +995,7 @@ Baseline (F2): decode 64,6 ms/token (15,5 tok/s), prefill 421 tokens 9,35 s
 (50 tok/s), lote/WIDTH=16 417,6 ms, ~2200 dispatches/passe de 128 linhas e
 ~2500/token, 12 dos 14 tipos GGUF em caminho escalar F32.
 Estado atual (ver §8): decode 36,1 ms/token (27,7 tok/s), prefill ~270 tok/s,
-lote/WIDTH=16 ~96 ms, lote/WIDTH=128 ~334 ms, 1763 dispatches/token,
+lote/WIDTH=16 ~96 ms, lote/WIDTH=128 ~334 ms, 1619 dispatches/token,
 13 tipos em caminho inteiro/dp4a
 (`quant_int.glsl`), projeções de atenção fundidas (`quant_matvec_list`),
 `CITRON_SCALAR=1`/`CITRON_NO_LIST=1` para A/B; logits bit-idênticos ao
@@ -1069,7 +1069,14 @@ baseline pré-fusão.
       6 dispatches para A/B (difere ~1–2 ulp no apply, 0,4% nos logits por
       flips de MoE; ver lição 19). Tentativa descartada: um único kernel com
       1 WG por linha lendo 1,2 MB de pesos F32 (0,6 ms/controle).
-- [ ] fusions restantes: `sigmoid_mul+quantize_x`, `router_topk+situ`.
+- [x] **`attn_rows` também no decode** + **`sigmoid_mul_q`**: o decode deixou
+      de usar `attn_scores`/`attn_softmax`/`attn_values` (3 kernels + scores no
+      scratch) e usa `attn_rows` (1 workgroup por head, online softmax),
+      removendo também o `s.scratch` por grupo; `sigmoid_mul_q` funde o gated
+      mul com a quantização Q8_0 do resultado (`s.qx_cache[gated]`). −144
+      despachos/token (1763 → 1619); bônus: **prefill × decode agora
+      bit-idênticos** (`gen-prefill-check5` relL2 = 0 em 5 prompts). Os shaders
+      `attn_scores/attn_softmax/attn_values` foram removidos (28 shaders).
 - [ ] atenção tiled/flash-like para contexto longo (hoje `attn_rows` é O(n_keys)
       por linha×head; `build/profile-ops.rb` com prompt N=2048+ para medir).
 - [ ] reduzir as cópias host↔device por token (`bank`/`passout`/`hidden`) e

@@ -43,9 +43,13 @@ e como reproduzir tudo. **Depois de qualquer compactação: reler `HANDOFF.md`
   14. `06319f4` — **F3**: `control` do loop em 3 dispatches
       (`rmsnorm2.comp` + `control_gf.comp`; `CITRON_OLD_CONTROL=1` para A/B):
       2051 → 1763 dispatches/token.
-  15. *(este commit)* — **F3**: LUTs de decodificação (`IQ4_PAIR_LUT` +
+  15. `2350831` — **F3**: LUTs de decodificação (`IQ4_PAIR_LUT` +
       `Q2_0_LUT` anexadas ao arena de tabelas em `graph.rb`): moe_down
       −9%, decode 36,1 ms/token (27,7 tok/s), prefill 1,56 s (270 tok/s).
+  16. *(este commit)* — **F3**: `attn_rows` no decode (remove
+      attn_scores/softmax/values + `s.scratch`) e `sigmoid_mul_q` (gated mul +
+      quantização Q8_0): 1763 → 1619 despachos/token; prefill × decode
+      bit-idênticos (relL2 = 0).
 
 ## 2. Fases: o que está pronto e o que não está
 
@@ -132,6 +136,10 @@ Feito:
   (26,5 tok/s), prefill 1,58 s (267 tok/s). `CITRON_OLD_CONTROL=1` reproduz o
   caminho antigo byte a byte (o fundido difere ~1–2 ulp no apply → 0,4% nos
   logits por flips de MoE).
+- **Atenção unificada**: `attn_rows` atende decode e lote (o decode deixou de
+  usar `attn_scores/attn_softmax/attn_values`, removidos; `s.scratch` não é
+  mais alocado). `sigmoid_mul_q.comp` funde o gated mul com a quantização
+  Q8_0 do resultado. Prefill × decode bit-idênticos.
 - **LUTs de decodificação** (`graph.rb` anexa 2 KiB ao arena de tabelas:
   `IQ4_PAIR_LUT` em word 8448 e `Q2_0_LUT` em word 8704; constantes
   `T_IQ4PAIR`/`T_Q2_0_LUT` em `quant_int.glsl`; os scripts de teste que
