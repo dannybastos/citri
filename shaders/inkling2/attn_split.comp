@@ -52,6 +52,7 @@ void main() {
     float m = s == 0u ? 0.0 : -3.4e38;
     float l = s == 0u ? 1.0 : 0.0;
     uint n_blocks = (n_keys + BLOCK - 1u) / BLOCK;
+    uint ring_mask = p.ring_size - 1u;   // ring_size is a power of two (RING) or 0
     for (uint b = s; b < n_blocks; b += p.n_split) {
         uint kb = b * BLOCK;
         uint nb = min(BLOCK, n_keys - kb);
@@ -67,7 +68,7 @@ void main() {
             uint j = j0 + grp;
             uint jc = min(j, nb - 1u);
             uint keypos = start + kb + jc;
-            uint idx = p.ring_size > 0u ? keypos % p.ring_size : keypos;
+            uint idx = p.ring_size > 0u ? (keypos & ring_mask) : keypos;
             uint kword = p.kv_base + idx * words_per_pos + kvh_word;
             float dot = 0.0;
             for (uint t = 0u; t < 8u; ++t) {
@@ -117,17 +118,32 @@ void main() {
             barrier();
         }
         l = l * alpha + sh_red[0];
+        // Two accumulators (even/odd keys) break the serial dependency chain of
+        // the value sum; the ring index is masked (power of two) instead of a
+        // modulo and the invariant base is hoisted out of the key loop.
         for (uint d = tid; d < head_dim; d += 64u) {
-            float acc = sh_acc[d] * alpha;
-            for (uint j = 0u; j < nb; ++j) {
-                uint keypos = start + kb + j;
-                uint idx = p.ring_size > 0u ? keypos % p.ring_size : keypos;
-                uint vword = p.kv_base + idx * words_per_pos + vkh_word + (d >> 1);
-                uint word = w[vword];
-                uint hb = (word >> (16u * (d & 1u))) & 0xffffu;
-                acc += sh_probs[j] * unpackHalf2x16(hb).x;
+            bool odd = (d & 1u) != 0u;
+            uint vbase = p.kv_base + vkh_word + (d >> 1);
+            float acc0 = sh_acc[d] * alpha;
+            float acc1 = 0.0;
+            uint j = 0u;
+            for (; j + 1u < nb; j += 2u) {
+                uint k0 = start + kb + j;
+                uint k1 = k0 + 1u;
+                uint i0 = p.ring_size > 0u ? (k0 & ring_mask) : k0;
+                uint i1 = p.ring_size > 0u ? (k1 & ring_mask) : k1;
+                vec2 h0 = unpackHalf2x16(w[vbase + i0 * words_per_pos]);
+                vec2 h1 = unpackHalf2x16(w[vbase + i1 * words_per_pos]);
+                acc0 += sh_probs[j] * (odd ? h0.y : h0.x);
+                acc1 += sh_probs[j + 1u] * (odd ? h1.y : h1.x);
             }
-            sh_acc[d] = acc;
+            if (j < nb) {
+                uint k0 = start + kb + j;
+                uint i0 = p.ring_size > 0u ? (k0 & ring_mask) : k0;
+                vec2 h0 = unpackHalf2x16(w[vbase + i0 * words_per_pos]);
+                acc0 += sh_probs[j] * (odd ? h0.y : h0.x);
+            }
+            sh_acc[d] = acc0 + acc1;
         }
         barrier();
         m = new_m;
