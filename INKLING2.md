@@ -302,7 +302,8 @@ caber em `0xffffffff` bytes; grupos com camada global (3 slots globais, ex. 11 e
 - Schedules: modo 0 = passe 0 (ou único); modos 1/2 = passes 1/2 com loop
   control (somente grupos core); modo 3 = `reset_state!` (`fill_zero` no conv
   state; chamado no início de cada requisição em `complete`).
-- Scratch do `attn_scores`/etc. é compartilhado entre schedules de um grupo
+- (O scratch de scores do antigo `attn_scores` não existe mais; `attn_rows`
+  usa só shared interno.)
   (`24 × max(1024, capacity)` words).
 - Gravação: `Compute.create` com 1º shader, `add_kernel` para os demais →
   índice em `@kernels`; pesos/tabelas carregados no buffer host mapeado →
@@ -360,9 +361,12 @@ caber em `0xffffffff` bytes; grupos com camada global (3 slots globais, ex. 11 e
   `subgroupClusteredAdd` por estado), `control_apply.comp`, `router_topk.comp`
   (sigmoid/bias, top-8 com `subgroupClusteredMax`/`Min` em vez de varredura
   serial; normalização ×8), `situ.comp`, `kv_store.comp` (F16),
-  `attn_scores.comp` (viés relativo tabela [16,1024] e sink), `attn_softmax.comp`
-  (sink logit zero no denominador), `attn_values.comp` (GQA, KV F16),
-  `sigmoid_mul.comp`, `add_scaled.comp`, `softcap.comp`, `fill_zero.comp`.
+  `sigmoid_mul.comp`, `sigmoid_mul_q.comp` (gated mul + Q8 do resultado),
+  `add_scaled.comp`, `softcap.comp`, `fill_zero.comp`, `rmsnorm_q.comp`
+  (norma + Q8), `rmsnorm2.comp` (norma dupla cur/msg do loop control),
+  `control_gf.comp` (gain/forget/apply fundidos), `quant_matvec_list.comp`
+  (multi-matvec das projeções de atenção). `attn_scores/attn_softmax/
+  attn_values.comp` foram removidos: `attn_rows.comp` atende decode e lote.
 - `quantize_x` é emitido sob demanda por `matvec`/`emit_expert` e cacheado por
   offset de x dentro de um schedule (nunca reutilizado para `act` do MoE, que
   muda por expert).
