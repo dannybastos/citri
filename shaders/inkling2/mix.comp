@@ -5,6 +5,11 @@
 // by every row; out is [query][row] of n_embd. 256 threads (8 waves) with a
 // subgroup-clustered reduction per state replace the old serial 64-entry sum
 // in lane 0 (mix was 15% of decode at 69 us/dispatch).
+// The d loop is the outer one with one accumulator pair per state (named
+// scalars, INKLING2.md lesson 18): the old nested state/d loop made the nine
+// element loads of each state a serial dependency chain in the decode (one
+// workgroup, 45 sequential loads -> 9 rounds of independent loads) and read
+// the query vector once per state.
 layout(local_size_x=256) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform P {
@@ -22,8 +27,29 @@ uint state_offset(uint i) {
 
 shared float red_ss[5 * 8];
 shared float red_dot[5 * 8];
-shared float norm_scale[5];
-shared float weights[5];
+shared float coef[5];
+
+// One state's (sum of squares, dot) accumulation for the element d, and the
+// subgroup-clustered reduction into the shared partials.
+#define MIX_ACC(i, ss, dt) if (p.n_states > (i)) { \
+    float sv_ = f32_at(state_offset(i) + row_off + d); \
+    ss += sv_ * sv_; dt += sv_ * qv; }
+#define MIX_WAVE(i, ss, dt) if (p.n_states > (i)) { \
+    float ss_w = subgroupClusteredAdd(ss, 32); \
+    float dot_w = subgroupClusteredAdd(dt, 32); \
+    if (lane == 0u) { red_ss[(i) * 8u + wave] = ss_w; red_dot[(i) * 8u + wave] = dot_w; } }
+
+// Per-state score of the softmaxed mixing weights (tid 0 after the barrier).
+#define MIX_SCORE(i, out) if (p.n_states > (i)) { \
+    float ss_ = 0.0, dot_ = 0.0; \
+    for (uint t_ = 0u; t_ < 8u; ++t_) { \
+        ss_ += red_ss[(i) * 8u + t_]; \
+        dot_ += red_dot[(i) * 8u + t_]; \
+    } \
+    float scale_ = 1.0 / sqrt(ss_ / float(n) + uintBitsToFloat(p.eps_bits)); \
+    coef[i] = scale_; \
+    out = dot_ * scale_ * (1.0 / sqrt(float(n))); \
+    if (out > best) best = out; }
 
 void main() {
     uint wg = gl_WorkGroupID.x;
@@ -33,54 +59,52 @@ void main() {
     uint lane = tid & 31u, wave = tid >> 5;
     uint n = p.n_embd;
     uint row_off = row * n;
-    for (uint i = 0u; i < p.n_states; ++i) {
-        uint so = state_offset(i) + row_off;
-        uint qo = p.query + q * n;
-        float ss = 0.0;
-        float dotv = 0.0;
-        for (uint d = tid; d < n; d += 256u) {
-            float sv = f32_at(so + d);
-            float qv = f32_at(qo + d);
-            ss += sv * sv;
-            dotv += sv * qv;
-        }
-        float ss_w = subgroupClusteredAdd(ss, 32);
-        float dot_w = subgroupClusteredAdd(dotv, 32);
-        if (lane == 0u) {
-            red_ss[i * 8u + wave] = ss_w;
-            red_dot[i * 8u + wave] = dot_w;
-        }
+    uint qo = p.query + q * n;
+    float ss0 = 0.0, ss1 = 0.0, ss2 = 0.0, ss3 = 0.0, ss4 = 0.0;
+    float dt0 = 0.0, dt1 = 0.0, dt2 = 0.0, dt3 = 0.0, dt4 = 0.0;
+    for (uint d = tid; d < n; d += 256u) {
+        float qv = f32_at(qo + d);
+        MIX_ACC(0, ss0, dt0)
+        MIX_ACC(1, ss1, dt1)
+        MIX_ACC(2, ss2, dt2)
+        MIX_ACC(3, ss3, dt3)
+        MIX_ACC(4, ss4, dt4)
     }
+    MIX_WAVE(0, ss0, dt0)
+    MIX_WAVE(1, ss1, dt1)
+    MIX_WAVE(2, ss2, dt2)
+    MIX_WAVE(3, ss3, dt3)
+    MIX_WAVE(4, ss4, dt4)
     barrier();
     if (tid == 0u) {
-        float scores[5];
         float best = -3.4e38;
-        for (uint i = 0u; i < p.n_states; ++i) {
-            float ss = 0.0;
-            float dotv = 0.0;
-            for (uint t = 0u; t < 8u; ++t) {
-                ss += red_ss[i * 8u + t];
-                dotv += red_dot[i * 8u + t];
-            }
-            float scale = 1.0 / sqrt(ss / float(n) + uintBitsToFloat(p.eps_bits));
-            norm_scale[i] = scale;
-            float score = dotv * scale * (1.0 / sqrt(float(n)));
-            scores[i] = score;
-            if (score > best) best = score;
-        }
+        float sc0 = 0.0, sc1 = 0.0, sc2 = 0.0, sc3 = 0.0, sc4 = 0.0;
+        MIX_SCORE(0, sc0)
+        MIX_SCORE(1, sc1)
+        MIX_SCORE(2, sc2)
+        MIX_SCORE(3, sc3)
+        MIX_SCORE(4, sc4)
+        float e0 = 0.0, e1 = 0.0, e2 = 0.0, e3 = 0.0, e4 = 0.0;
         float total = 0.0;
-        for (uint i = 0u; i < p.n_states; ++i) {
-            weights[i] = exp(scores[i] - best);
-            total += weights[i];
-        }
-        for (uint i = 0u; i < p.n_states; ++i) weights[i] /= total;
+        if (p.n_states > 0u) { e0 = exp(sc0 - best); total += e0; }
+        if (p.n_states > 1u) { e1 = exp(sc1 - best); total += e1; }
+        if (p.n_states > 2u) { e2 = exp(sc2 - best); total += e2; }
+        if (p.n_states > 3u) { e3 = exp(sc3 - best); total += e3; }
+        if (p.n_states > 4u) { e4 = exp(sc4 - best); total += e4; }
+        // coef[i] = (exp(sc_i - best) / total) * norm_scale[i]: the same
+        // product the output loop used to compute per element.
+        if (p.n_states > 0u) coef[0] = (e0 / total) * coef[0];
+        if (p.n_states > 1u) coef[1] = (e1 / total) * coef[1];
+        if (p.n_states > 2u) coef[2] = (e2 / total) * coef[2];
+        if (p.n_states > 3u) coef[3] = (e3 / total) * coef[3];
+        if (p.n_states > 4u) coef[4] = (e4 / total) * coef[4];
     }
     barrier();
     uint obase = p.outv + (q * p.rows + row) * n;
     for (uint d = tid; d < n; d += 256u) {
         float outv = 0.0;
         for (uint i = 0u; i < p.n_states; ++i)
-            outv += weights[i] * norm_scale[i] * f32_at(state_offset(i) + row_off + d);
+            outv += coef[i] * f32_at(state_offset(i) + row_off + d);
         w[obase + d] = floatBitsToUint(outv);
     }
 }
