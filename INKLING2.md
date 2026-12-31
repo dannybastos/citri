@@ -349,24 +349,30 @@ caber em `0xffffffff` bytes; grupos com camada global (3 slots globais, ex. 11 e
   matrizes 2304×64 (controles de loop) que antes caíam no `f32matmul` full-row
   (0,235 → 0,031 ms em 2304×64 batch 16). `f32matmul` fica só para linhas >
   4096.
-- `attn_rows.comp` (atenção em lote), `moe_plan.comp`, `moe_gate_up_situ.comp`,
-  `moe_down.comp`, `moe_combine.comp` (MoE agrupado por expert). `moe_gate_up_situ`
+- `attn_split.comp` + `attn_combine.comp` (atenção em splits de 256 chaves:
+  parciais `(m, l, acc)` por (linha, head, split) e combine log-sum-exp com o
+  gate + Q8), `attn_prep.comp` (3 L2 clips + RMSNorm do v + gravação do anel
+  K/V F16 numa grade linhas × 64 tarefas), `moe_plan.comp`,
+  `moe_gate_up_situ.comp`, `moe_down.comp`, `moe_combine.comp` (MoE agrupado
+  por expert). `moe_gate_up_situ`
   e `moe_down` têm também o **caminho decode** (qx != 0 e `stride == 1`): grade
   = linha × slot de job (`ids` no lugar de `order`, sem `moe_plan`) e uma única
   redução por `subgroupClusteredAdd`; o caminho em lote usa a mesma redução por
   subgroup por tile de jobs (no lugar da árvore de 6 rodadas de barreira).
-- `rmsnorm.comp`, `l2clip.comp` (escala por canal + clip L2 + tau opcional),
-  `conv.comp` (short-conv com taps dinâmicos + atualização do estado),
-  `mix.comp` (atenção sobre blocos de residual/loop; 256 threads +
-  `subgroupClusteredAdd` por estado), `control_apply.comp`, `router_topk.comp`
-  (sigmoid/bias, top-8 com `subgroupClusteredMax`/`Min` em vez de varredura
-  serial; normalização ×8), `situ.comp`, `kv_store.comp` (F16),
-  `sigmoid_mul.comp`, `sigmoid_mul_q.comp` (gated mul + Q8 do resultado),
-  `add_scaled.comp`, `softcap.comp`, `fill_zero.comp`, `rmsnorm_q.comp`
-  (norma + Q8), `rmsnorm2.comp` (norma dupla cur/msg do loop control),
-  `control_gf.comp` (gain/forget/apply fundidos), `quant_matvec_list.comp`
-  (multi-matvec das projeções de atenção). `attn_scores/attn_softmax/
-  attn_values.comp` foram removidos: `attn_rows.comp` atende decode e lote.
+- `rmsnorm.comp` (e o antigo `l2clip.comp`, agora dentro de `attn_prep`),
+  `conv.comp` (short-conv com taps dinâmicos + atualização do estado + soma do
+  residual opcional `addv`), `mix.comp` (atenção sobre blocos de residual/loop;
+  256 threads + `subgroupClusteredAdd` por estado, laço de elementos por fora
+  desenrolado 2x), `control_apply.comp`, `router_topk.comp` (sigmoid/bias,
+  top-8 com `subgroupClusteredMax`/`Min` em vez de varredura serial;
+  normalização ×8), `situ.comp`, `softcap.comp`, `fill_zero.comp`,
+  `rmsnorm_q.comp` (norma + Q8 com um bloco por cluster de 32 lanes),
+  `rmsnorm2.comp` (norma dupla cur/msg do loop control), `control_gf.comp`
+  (gain/forget/apply fundidos), `quant_matvec_list.comp` (multi-matvec das
+  projeções de atenção). Removidos: `attn_scores/attn_softmax/attn_values`
+  (o `attn_rows` os substituiu), e depois `attn_rows`, `l2clip`, `kv_store`,
+  `sigmoid_mul`, `sigmoid_mul_q` e `add_scaled` (fundidos em `attn_split` +
+  `attn_combine`, `attn_prep` e `conv`; 24 shaders no total).
 - `quantize_x` é emitido sob demanda por `matvec`/`emit_expert` e cacheado por
   offset de x dentro de um schedule (nunca reutilizado para `act` do MoE, que
   muda por expert).
@@ -424,10 +430,13 @@ core (`Citri::PromptCache`) é alimentado por dois canais:
   itera as linhas atualizando o estado sequencialmente, `kv_store` escreve
   `base + r`, `router_topk` usa 1 workgroup por linha, `situ` recebe `rows`,
   `mix` indexa `states + row * n_embd` e gera `[q][row][n_embd]`.
-- **Atenção em lote**: `attn_rows.comp` substitui scores/softmax/values quando
-  `rows > 1`: 1 workgroup por (linha, head), online softmax em blocos de 256
-  chaves com o sink 0 como máximo inicial; o decode mantém as três kernels
-  validadas.
+- **Atenção**: `attn_split.comp` + `attn_combine.comp` substituem
+  scores/softmax/values (e o `attn_rows`): 1 workgroup por (linha, head,
+  split), online softmax em blocos de 256 chaves com o sink 0 como máximo
+  inicial só no split 0; o combine faz log-sum-exp dos parciais, o gate e os
+  registros Q8. O lote usa `n_split = 1`; o decode usa 8 splits (era 1 WG por
+  head, 24 WGs de 2 waves em 64 CUs, limitado por latência em contexto
+  longo).
 - **MoE em lote**: `moe_plan` agrupa os `rows * 8` jobs por expert (1 WG, 128
   threads); `moe_gate_up_situ` (1 WG por linha de `n_ff`, percorre os experts
   e lê a linha de peso 1× por tile de 8 jobs) e `moe_down` (1 WG por linha de
@@ -608,32 +617,41 @@ echo "The capital of France is" | ruby -Ilib bin/citri -e Inkling2 \
   (anote `uptime` junto com a medição; os números abaixo são de GPU livre,
   exceto onde indicado):
   - prefill 421 tokens (`build/gen-prefill-bench.rb`, top=1377 nos dois):
-    `batch=128` 9,35 s (50 tok/s) → **1,56 s (270 tok/s)**; `batch=16`
+    `batch=128` 9,35 s (50 tok/s) → **1,54 s (273 tok/s)**; `batch=16`
     9,8 s → 2,52 s (167 tok/s);
   - decode (`build/gen.rb`, 18 tokens, temp 0): 64,6 ms/token (15,5 tok/s) →
-    **20,9–22,3 ms/token (45–48 tok/s)**; com `CITRON_SCALAR=1` (rollback)
+    **19,9 ms/token (50,2 tok/s)**; com `CITRON_SCALAR=1` (rollback)
     53,5 ms/token. O ganho final vem de `build/bench-decode-split.rb`:
-    `decode_token` 16,5 ms + `sample_logits` 4,4 ms (era 11,7 ms) + ~1 ms de
+    `decode_token` ~16 ms + `sample_logits` 4,4 ms (era 11,7 ms) + ~1 ms de
     engine;
   - perfil lote/WIDTH=16: 417,6 → **96,4 ms/run** (moe_gate_up_situ 132 → 27,
     quant_matvec_tiled 120 → 19,5, moe_down 34 → 17,4, f32matvec_tiled 37,6 →
     9,6, rmsnorm 34,7 → 8,7);
-  - perfil lote/WIDTH=128: 506 → **325–331 ms** por passe de 128 linhas
-    (moe_gate_up_situ 110, moe_down 65, quant_matvec_list 62 +
-    quant_matvec_tiled 17 (eram 138 juntos), attn_rows 22, f32matvec_tiled 25,
-    moe_plan 4,8–9,3 — era 15,2 antes do moe_plan paralelo);
-  - perfil decode: 68,0 → **23,1 ms/run** (rmsnorm_q 3,0,
-    quant_matvec_list 2,7, mix 2,5, moe_gate_up_situ 2,3,
-    quant_matvec_tiled 1,7, moe_down 1,6, f32matvec_tiled 1,5, rmsnorm2 1,1,
-    control_gf 1,1, attn_rows 1,0, add_scaled 0,9, conv 0,85);
+  - perfil lote/WIDTH=128: 506 → **~323 ms** por passe de 128 linhas
+    (moe_gate_up_situ 110, moe_down 65, quant_matvec_list 61 +
+    quant_matvec_tiled 17 (eram 138 juntos), attn_split 21,5, conv 11,2 (com o
+    add residual), moe_plan 2,5–9 — era 15,2 antes do moe_plan paralelo);
+  - perfil decode (contexto curto, **1339 despachos/token**): 68,0 →
+    **21,3 ms/run** (quant_matvec_list 2,7, moe_gate_up_situ 2,4, mix 2,0,
+    rmsnorm_q 1,9, quant_matvec_tiled 1,8, moe_down 1,7, f32matvec_tiled 1,5,
+    conv 1,4, attn_split 1,1, rmsnorm2 1,1, control_gf 0,9, attn_prep 0,6,
+    attn_combine 0,6, router_topk 0,5);
+  - **contexto longo** (`build/bench-long-ctx.rb`): decode 20,2–20,5 ms até
+    2048 chaves, 21,6 ms a 4096 e 24,1 ms a 8192 (antes dos splits: 47,9 ms a
+    2048, crescendo linear com as chaves — `attn_rows` com 24 WGs de 2 waves
+    era limitado por latência). Prefill de 2048 tokens 10,2 s; 8192 tokens
+    60,7 s (~2/3 é atenção, ainda sem splits no lote);
   - paridade: top-1/top-5 do prefill × decode iguais em 5 prompts
-    (`build/gen-prefill-check5.rb`, **relL2 = 0**, bit-idêntico), logits top-1
-    iguais ao `reference-logits` e ao caminho escalar (relL2 0,4–3% por flips de
+    (`build/gen-prefill-check5.rb`, **relL2 = 0**, bit-idêntico até 1024 chaves
+    porque o agrupamento de splits coincide); acima disso (~4e-6 na saída da
+    atenção pelo reagrupamento do online softmax) os logits diferem ~10% por
+    flips de MoE com top-1/top-5 preservados (lição 22). Logits top-1 iguais
+    ao `reference-logits` e ao caminho escalar (relL2 0,4–3% por flips de
     MoE); com `CITRON_SCALAR=1` os logits reproduzem o baseline escalar (relL2
     ≤2e-5); `CITRON_NO_LINKS=1` e o caminho com links dão logits bit-idênticos
-    (`build/gen-links-check.rb` + `cmp`);
-  - arena: 10 314,3 MiB batch 1 / 10 945,8 MiB batch 128 (+2 MiB pelos slots
-    de saída por passe dos grupos de loop).
+    (`build/gen-links-check.rb` + `cmp`), assim como cada fusão de despacho
+    (`build/gen-logits-dump.rb` + `cmp` contra o commit anterior);
+  - arena: 10 315,0 MiB batch 1 / 10 921,3 MiB batch 128.
 - Template fixtures: compilar `diagnostics/jinja-render.cpp` (linkando
   `common/jinja/*.cpp`, `common/unicode.cpp`, `common/json.cpp` e stub
   `ggml_abort`) para `build/jinja-render`, depois
@@ -807,6 +825,22 @@ echo "The capital of France is" | ruby -Ilib bin/citri -e Inkling2 \
     `each` iterar para sempre allocando até estourar a memória (>50 GB de RSS
     numa execução). Inicialize os ivars antes de `allocate_io` e prefira um
     `Array` explícito.
+22. **Paralelismo da atenção e amplificação por MoE**: com 1 workgroup por
+    (linha, head) o decode tinha só 24 WGs de 2 waves em 64 CUs e ficava
+    limitado por latência (0,87 ms/dispatch com 1024 chaves, 1,7 ms com 2048
+    = ~70% do token). Dividir os blocos de chaves em splits (`attn_split` +
+    `attn_combine`) levou o decode a 2048 de 47,9 para 20,5 ms (8 splits foi
+    melhor que 16: o combine lê 2x mais parciais sem ganho). O reagrupamento
+    do online softmax muda só ~4e-6 na saída da atenção, mas isso vira **~10%
+    de relL2 nos logits** por flips de roteamento do MoE (top-1/top-5
+    preservados) — o mesmo efeito da lição 16/19; por isso prefill × decode só
+    é bit-idêntico enquanto o agrupamento coincide (`n_blocks <= n_split`).
+    Duas armadilhas de medição: dados de preenchimento 0x11 viram NaN/Inf em
+    half; e `bench-kernels.rb` deixa as tabelas IQ zeradas (todos os lanes
+    leem a mesma entrada da grade — para tipos IQ use
+    `build/bench-iq-table.rb`, que carrega `iq-tables.bin` e pesos aleatórios:
+    no formato real de 8 jobs/expert as buscas nas grades são só 17–28% do
+    kernel MoE, e as cargas de qx 21%).
 
 ## 10. Limitações e próximos passos
 
@@ -1022,10 +1056,10 @@ Implementado e validado no R9700 (detalhes em §6 e números em §8).
 Baseline (F2): decode 64,6 ms/token (15,5 tok/s), prefill 421 tokens 9,35 s
 (50 tok/s), lote/WIDTH=16 417,6 ms, ~2200 dispatches/passe de 128 linhas e
 ~2500/token, 12 dos 14 tipos GGUF em caminho escalar F32.
-Estado atual (ver §8): decode 21 ms/token (45–48 tok/s; 16,5 ms de GPU +
-4,4 ms de sampling), prefill ~270 tok/s,
-lote/WIDTH=16 ~96 ms, lote/WIDTH=128 ~325–331 ms, 1619 dispatches/token,
-13 tipos em caminho inteiro/dp4a
+Estado atual (ver §8): decode **19,9 ms/token (50 tok/s; ~16 ms de GPU +
+4,4 ms de sampling)**, prefill ~273 tok/s, lote/WIDTH=16 ~96 ms,
+lote/WIDTH=128 ~323 ms, **1339 dispatches/token**, contexto 2048/8192 no
+decode a 20,5/24,1 ms, 13 tipos em caminho inteiro/dp4a
 (`quant_int.glsl`), projeções de atenção fundidas (`quant_matvec_list`),
 `CITRON_SCALAR=1`/`CITRON_NO_LIST=1`/`CITRON_NO_LINKS=1` para A/B; o lote ×
 decode é bit-idêntico (relL2 = 0) e cada fusão foi validada contra o caminho
@@ -1108,8 +1142,27 @@ das mudanças de ordem de soma — lição 19).
       despachos/token (1763 → 1619); bônus: **prefill × decode agora
       bit-idênticos** (`gen-prefill-check5` relL2 = 0 em 5 prompts). Os shaders
       `attn_scores/attn_softmax/attn_values` foram removidos (28 shaders).
-- [ ] atenção tiled/flash-like para contexto longo (hoje `attn_rows` é O(n_keys)
-      por linha×head; `build/profile-ops.rb` com prompt N=2048+ para medir).
+- [x] **atenção em splits no decode** (`attn_split` + `attn_combine`): o
+      kernel de 1 WG por head tinha 24 WGs de 2 waves em 64 CUs e era limitado
+      por latência (0,87 ms/dispatch com 1024 chaves, 1,7 ms com 2048 = ~70%
+      do token a 2048). `attn_split` distribui os blocos de 256 chaves por
+      `ATTN_SPLITS` (8 no decode, 1 no lote) gravando parciais `(m, l,
+      acc[128])`; `attn_combine` faz o log-sum-exp, o gate e os registros Q8.
+      Decode a 2048: **47,9 → 20,5 ms**; 8192: 24,1 ms. Com `n_blocks <=
+      n_split` o resultado é bit-idêntico ao kernel anterior (prefill × decode
+      exato até 1024 chaves); acima disso ~4e-6 na saída da atenção.
+- [ ] atenção no **lote** em contexto longo (prefill de 8192 tokens = 60,7 s,
+      ~2/3 é atenção): o lote já tem 3072 WGs mas os K continuam sem coalescer
+      (1 lane por chave); o staging em shared de 16,6 KB piorou por derrubar a
+      ocupação — tentar blocos menores (16–32 chaves) ou transpor o K/V.
+- [x] **fusões de despacho no decode** (`57d243b`): `conv` absorve o
+      `add_scaled` dos resíduos (−88), `attn_prep` funde 3 `l2clip` + `rmsnorm`
+      do v + `kv_store` (−192), o gate + Q8 migrou para `attn_combine`
+      (`sigmoid_mul`/`sigmoid_mul_q` e `attn_rows` removidos), `rmsnorm_q`
+      quantiza com um bloco por cluster de 32 lanes (0,019 → 0,013 ms) e `mix`
+      desenrolou o laço de elementos 2x (0,020 → 0,015 ms com 4 estados).
+      1619 → 1291 → 1339 despachos/token; logits bit-idênticos em contexto
+      curto (`build/gen-logits-dump.rb` + `cmp`), 24 shaders.
 - [x] **`moe_plan` paralelo**: 1 workgroup de 1 wave (32 threads) por expert
       com `subgroupBallot` para o prefixo dentro de cada bloco de 32 jobs
       (ordem da lista idêntica à varredura sequencial; `build/test-moe-plan.rb`

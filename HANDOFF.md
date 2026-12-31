@@ -65,22 +65,32 @@ compactação: reler `HANDOFF.md` (este arquivo) e as seções §8, §9, §13 do
   21. `12650f2` — **F3**: `mix` e `quantize_x` sem arrays em Function storage
       (eram os 2 últimos shaders com `Function__arr`): `mix` rows=1 0,027 →
       0,018 ms, `quantize_x` 0,010 → 0,004 ms; logits bit-idênticos.
+  22. `57d243b` — **F3**: fusões de despacho no decode (`conv` + add residual,
+      `attn_prep` = 3 l2clips + vnorm + `kv_store`, `attn_split` +
+      `attn_combine` com o gate/Q8, `rmsnorm_q` por cluster de 32 lanes, `mix`
+      desenrolado) e **atenção em splits**: 1619 → **1291 → 1339**
+      despachos/token; decode curto 23,1 → 21,1 ms/run; **contexto 2048:
+      47,9 → 20,5 ms**, 8192: 24,1 ms; prefill/lote 322,7 ms/passe; 24
+      shaders.
 
-### Shaders atuais (`shaders/inkling2/` — 28 `.spv`)
+### Shaders atuais (`shaders/inkling2/` — 24 `.spv`)
 
 Novos nesta sessão de F3: `quant_int.glsl` (decodificadores inteiros por
 chunk), `quant_matvec_list.comp` (multi-matvec fundido),
-`rmsnorm_q.comp` (norma + Q8), `rmsnorm2.comp` (norma dupla cur/msg),
-`control_gf.comp` (gain/forget/apply fundidos), `sigmoid_mul_q.comp`
-(gated mul + Q8).
-Removidos: `attn_scores.comp`, `attn_softmax.comp`, `attn_values.comp`
-(o decode usa `attn_rows`).
+`rmsnorm_q.comp` (norma + Q8, quantização por cluster de 32 lanes),
+`rmsnorm2.comp` (norma dupla cur/msg), `control_gf.comp`
+(gain/forget/apply fundidos), `attn_prep.comp` (clips q/k/r + vnorm +
+gravação do anel K/V F16), `attn_split.comp` + `attn_combine.comp`
+(atenção em splits + gate/Q8).
+Removidos: `attn_scores.comp`, `attn_softmax.comp`, `attn_values.comp`,
+`l2clip.comp`, `kv_store.comp`, `sigmoid_mul.comp`, `sigmoid_mul_q.comp`,
+`add_scaled.comp`, `attn_rows.comp` (substituído por `attn_split` +
+`attn_combine`).
 Reescritos para eliminar Function storage: `mix.comp` (laço de elementos por
-fora com acumuladores nomeados por estado; `coef[i] =
-(e_i/total)*scale` pré-computado), `quantize_x.comp` (lê o bloco de 32
-floats duas vezes em vez de `vals[32]`), `moe_plan.comp` (1 WG de 32 threads
-por expert com ballot; grid = 128). Nenhum dos 28 shaders tem mais
-`Function__arr` (`spirv-dis ... | grep -c Function__arr` = 0).
+fora com acumuladores nomeados por estado, desenrolado 2x), `quantize_x.comp`
+(lê o bloco de 32 floats duas vezes em vez de `vals[32]`), `moe_plan.comp`
+(1 WG de 32 threads por expert com ballot; grid = 128). Nenhum dos 24
+shaders tem `Function__arr` (`spirv-dis ... | grep -c Function__arr` = 0).
 `shaders/inkling2/quant_blocks.glsl` continua sendo o caminho escalar F32
 (fallback: `qx == 0`, F16/BF16/IQ1_M/Q2_K/Q3_K e `CITRON_SCALAR=1`).
 
@@ -229,14 +239,38 @@ por expert com ballot; grid = 128). Nenhum dos 28 shaders tem mais
     parede): `Array#max`/`index` no ganancioso (9,7 → 1,6 ms), `Array#max(k)` +
     varredura `while` no top-k (20,6 → 7,3 ms), fallback com NaN via `rescue`.
     Sampling 4,4 ms/token; `gen.rb` 37,7 → **20,9–22,3 ms/token (45–48 tok/s)**.
+16. **Fusões de despacho no decode** (`57d243b`):
+    - `conv` absorveu o `add_scaled` dos resíduos de atenção e FFN (`addv`);
+      `attn_prep` fundiu os 3 `l2clip` + `rmsnorm` do v + `kv_store` (grade
+      linhas × 64 tarefas, 256 threads para as reduções saírem idênticas);
+      `attn_rows` + `sigmoid_mul_q` viraram `attn_split` + `attn_combine`
+      (gate e Q8 no combine); `rmsnorm_q` quantiza com um bloco por cluster de
+      32 lanes (0,019 → 0,013 ms; 153/token); `mix` desenrolado 2x (4 estados
+      rows=1: 0,020 → 0,015 ms). 1619 → 1291 despachos/token, logits
+      bit-idênticos ao HEAD anterior em contexto curto.
+17. **Atenção em splits** (`57d243b`): 1 WG por (linha, head) tinha 24 WGs de
+    2 waves em 64 CUs → latência: 0,87 ms por dispatch com 1024 chaves e
+    1,7 ms com 2048 (~70% do token a 2048). `attn_split` distribui os blocos
+    de 256 chaves por `ATTN_SPLITS` (8 no decode, 1 no lote) e grava parciais
+    (m, l, acc[128]); `attn_combine` junta por log-sum-exp, aplica o gate e
+    escreve os registros Q8. **Contexto 2048: 47,9 → 20,5 ms; 8192: 24,1 ms**;
+    decode curto 21,1 ms/run (1339 despachos); lote 322,7 ms/passe de 128
+    linhas. n_blocks ≤ n_split (contexto ≤ 1024 chaves) → prefill × decode
+    ainda bit-idêntico; acima disso a saída da atenção difere ~4e-6 (MoE
+    amplifica para ~10% nos logits, top-1/top-5 preservados — lição 22).
 
 **Restante de F3 (ver §5 para ordem e detalhes):**
 - **WMMA/cooperative matrix** (gfx11/gfx12) para os matvecs quantizados — o
   ganho restante de 5–10×; hoje `moe_gate_up_situ` + `moe_down` +
-  `quant_matvec_list` = ~70% do passe de 128 linhas.
-- Decodificadores IQ1_S/IQ2 (tabelas de grid 2–16 KB com thrash de L1:
-  IQ1_S 124 GB/s, IQ2_XXS 166, IQ2_XS 184 vs Q6_K 553, Q8_0 465).
-- Atenção tiled/flash para contexto longo (perfil com prompt N=2048+).
+  `quant_matvec_list` = ~68% do passe de 128 linhas.
+- Decodificadores IQ1_S/IQ2: medido com tabelas reais e pesos aleatórios
+  (`build/bench-iq-table.rb`), as buscas nas grades são só 17–28% do kernel no
+  formato real (8 jobs/expert); o gargalo do `moe_gate_up_situ` é o custo por
+  job (cargas de qx + dp4a), não a tabela.
+- Atenção no lote em contexto longo (prefill de 8192 tokens = 60,7 s, ~2/3
+  é atenção) — o lote tem paralelismo sobrando em linhas mas continua com K não
+  coalescido; um kernel tiled/flash com staging em shared pequeno (para não
+  derrubar a ocupação) é o próximo passo.
 - Opcional: `quantize_x` restante do `act` do MoE (48/token, 0,2 ms) e mais
   fusões de despachos pequenos no decode (1619 despachos/token, ~10 µs cada).
 
@@ -267,41 +301,56 @@ RUBYLIB=lib ruby build/bench-kernels.rb [rmsnorm mix f32matmul f32matvec_tiled g
   mudam todos os números.
 
 ### Benchmarks ponta a ponta (R9700, IQ3_S)
-- `build/gen-prefill-bench.rb` (421 tokens, top=1377, `finite=0`):
-  `BATCH=128` **1,56 s (269,7 tok/s)**; `BATCH=64` 1,65 s (255,7 tok/s);
-  `BATCH=16` 2,53 s (166,2 tok/s). Baseline F2: 9,35 s (50 tok/s) → **6,0×**.
+- `build/gen-prefill-bench.rb` (421 tokens, top=1377, `finite=0`, GPU livre):
+  `BATCH=128` **1,54 s (273,1 tok/s)**; `BATCH=64` 1,65 s (255,7 tok/s);
+  `BATCH=16` 2,53 s (166,2 tok/s). Baseline F2: 9,35 s (50 tok/s) → **6,1×**.
   (Medições com outro app na GPU dão ~1,65–1,7 s — confira `uptime`.)
-- `build/gen.rb` (prompt 18 tokens, 18 de saída, temp 0):
-  **20,9–22,3 ms/token (45–48 tok/s)** = `decode_token` 16,5 ms + sampling
-  4,4 ms + ~1 ms de engine (`build/bench-decode-split.rb`);
-  `CITRON_SCALAR=1` (rollback): 50,5 ms/token (19,8 tok/s). Baseline F2:
-  64,6 ms/token (15,5 tok/s) → **~3,1×**.
-- Arena (`build/gen-arena-size.rb`): batch=1 **10 314,3 MiB**; batch=128
-  **10 945,8 MiB** (era 10 999,7 no F2, 10 943,6 antes dos slots de saída por
-  passe).
+- `build/gen.rb` (prompt 18 tokens, 18 de saída, temp 0, GPU livre):
+  **19,9 ms/token (50,2 tok/s)** = `decode_token` ~16 ms + sampling 4,4 ms +
+  ~1 ms de engine (`build/bench-decode-split.rb`); com `CITRON_SCALAR=1`
+  (rollback) 50,5 ms/token (19,8 tok/s). Baseline F2: 64,6 ms/token
+  (15,5 tok/s) → **~3,2×**.
+- Arena (`build/gen-arena-size.rb`): batch=1 **10 315,0 MiB**; batch=128
+  **10 921,3 MiB** (era 10 999,7 no F2).
 
-### Perfil decode (~1619 despachos/token, 23,09 ms/run)
+### Perfil decode (~1339 despachos/token, 21,3 ms/run em contexto curto)
 ```
-rmsnorm_q            12,8%  (153× 0,019 ms)
-quant_matvec_list    11,5%  (104× 0,026 ms)   <- projeções de atenção fundidas
-mix                  10,8%  (120× 0,021 ms)
-moe_gate_up_situ     10,1%  (48× 0,049 ms)    <- IQ1_S/IQ2/IQ3
-quant_matvec_tiled    7,4%  (49× 0,035 ms)    <- head (201k) + outros
-moe_down              7,1%  (48× 0,034 ms)    <- IQ4_NL/Q2_0 (LUTs)
-f32matvec_tiled       6,3%  (144× 0,010 ms)   <- down/router
-rmsnorm2              4,8%  (96× 0,012 ms)
-control_gf            4,7%  (96× 0,011 ms)
-attn_rows 4,2% · add_scaled 4,0% · conv 3,7% · kv_store 2,8% · l2clip 2,5%
-router_topk 2,2% · sigmoid_mul_q 2,1% · moe_combine 1,0% · quantize_x 0,9%
-(0,004 ms, era 0,010) · rmsnorm 0,8% · softcap 0,0%
-por grupo (ms/run): pre_a 1,98 pre_b 0,45 core_a1 4,31 core_a2 2,90 core_a3 1,54
-core_b1 4,40 core_b2 2,98 core_b3 1,52 suffix1..3 ~0,75 head 0,88
+quant_matvec_list    12,9%  (104× 0,026 ms)   <- projeções de atenção fundidas
+moe_gate_up_situ     11,7%  (48× 0,050 ms)    <- IQ1_S/IQ2/IQ3
+mix                   9,7%  (120× 0,017 ms)
+rmsnorm_q             9,3%  (153× 0,013 ms)   <- era 0,019
+quant_matvec_tiled    8,5%  (49× 0,036 ms)    <- head (201k) + outros
+moe_down              8,2%  (48× 0,035 ms)    <- IQ4_NL/Q2_0 (LUTs)
+f32matvec_tiled       7,2%  (144× 0,010 ms)   <- down/router
+conv                  6,6%  (192× 0,007 ms)   <- absorveu o add_scaled
+attn_split            5,5%  (48× 0,024 ms)
+rmsnorm2              5,5%  (96× 0,012 ms)
+control_gf            4,3%  (96× 0,009 ms)
+attn_prep             3,0%  (48× 0,013 ms)    <- era l2clip×3+rmsnorm+kv_store
+attn_combine          3,0%  (48× 0,013 ms)    <- gate + Q8
+router_topk 2,6% · moe_combine 1,2% · quantize_x 1,0% (0,004 ms) · softcap 0,0%
+por grupo (ms/run): pre_a 1,91 pre_b 0,43 core_a1 3,89 core_a2 2,68 core_a3 1,37
+core_b1 4,01 core_b2 2,66 core_b3 1,38 suffix1..3 ~0,68 head 0,90
 ```
-Despachos por token (`build/hist-dispatches.rb`, 1619): conv 192, rmsnorm_q
-153, f32matvec_tiled 144, l2clip 144, mix 120, quant_matvec_list 104,
-control_gf 96, rmsnorm2 96, add_scaled 88, quant_matvec_tiled 49,
-sigmoid_mul_q 48, attn_rows 48, router_topk 48, moe_gate_up_situ 48,
-quantize_x 48, moe_down 48, moe_combine 48, kv_store 48, rmsnorm 48, softcap 1.
+Despachos por token (`build/hist-dispatches.rb`, 1339): conv 192, rmsnorm_q
+153, f32matvec_tiled 144, mix 120, quant_matvec_list 104, rmsnorm2 96,
+control_gf 96, quant_matvec_tiled 49, attn_prep 48, attn_split 48,
+attn_combine 48, router_topk 48, moe_gate_up_situ 48, quantize_x 48, moe_down
+48, moe_combine 48, softcap 1.
+
+### Contexto longo (`build/bench-long-ctx.rb`, `CTX=N`)
+```
+pos=512   20,4 ms · pos=1024  20,2 ms · pos=2048  20,5 ms
+pos=4096  21,6 ms · pos=8192  24,1 ms      (antes dos splits: 47,9 ms a 2048)
+prefill 2048 tokens 10,2 s · 8192 tokens 60,7 s (~2/3 é atenção)
+```
+- `build/bench-attn.rb` / `bench-attn2.rb` medem `attn_rows`/`attn_split`
+  isolados (grade 24 WGs no decode): 1024 chaves 0,87 ms e 2048 1,7 ms antes
+  dos splits (24 WGs de 2 waves em 64 CUs = latência, não banda).
+- `build/test-attn-split.rb`: `attn_combine` com nsplit 1/2/4/8/16 → saída
+  `gated` idêntica em n_blocks ≤ nsplit e ~4e-6 acima (reagrupamento do online
+  softmax); `build/check-attn-splits.rb` mostra os logits de decode a pos 1024
+  com splits 1 vs 8 (~10% de relL2 **por flips de MoE**, top-1/top-5 iguais).
 
 ### Perfil lote WIDTH=16 (~84,4 ms/run para 16 linhas)
 ```
@@ -315,20 +364,19 @@ quant_matvec_tiled 3,5% · mix 3,3% · attn_rows 3,2% · control_gf 2,6%
 ```
 (baseline F2: 417,6 ms/run.)
 
-### Perfil lote WIDTH=128 (325–331 ms por passe de 128 linhas)
+### Perfil lote WIDTH=128 (~323 ms por passe de 128 linhas)
 ```
-moe_gate_up_situ  33,2%  (48× 2,288 ms)
-moe_down          19,8%  (48× 1,362 ms)
-quant_matvec_list 18,8%  (104× 0,598 ms)
-attn_rows          6,8%  (48× 0,472 ms)
-quant_matvec_tiled 5,0%  (48× 0,351 ms)
-control_gf         3,2%  (96× 0,109 ms)
-f32matvec_tiled    2,4%  (144× 0,055 ms)
-conv               2,4%  (192× 0,040 ms)
-moe_plan           1,5–2,8%  (48× 0,10–0,19 ms; era 0,317 ms / 4,5%)
+moe_gate_up_situ   ~110 ms (48× 2,29 ms)
+moe_down            ~65 ms (48× 1,36 ms)
+quant_matvec_list   ~61 ms (104× 0,59 ms)
+attn_split         21,5 ms (48× 0,45 ms)   <- o lote usa n_split = 1
+conv               11,2 ms (192× 0,058 ms) <- com o add residual
+moe_plan            2,5 ms (48× 0,051 ms; era 14–15 ms antes do paralelo)
+attn_prep / attn_combine  ~1,0 ms cada
 router_topk        0,3%  (48× 0,017 ms)
 ```
-(baseline F2 neste modo: 506 ms; antes do moe_plan paralelo: 338,95 ms.)
+(baseline F2 neste modo: 506 ms; antes do moe_plan paralelo: 338,95 ms;
+número ponta a ponta: `gen-prefill-bench` 1,54 s para 421 tokens.)
 
 ### Bench por qtype (`build/bench-kernels.rb gemvtypes` / `moetypes` / `moesweep`)
 ```
@@ -395,7 +443,14 @@ Scripts em `build/` (gitignored, recriáveis):
   glslc --target-env=vulkan1.3 -O -I shaders/inkling2 build/moe_plan_old.comp -o build/moe_plan_old.spv`);
   `gen-links-check.rb` (grava os logits de 5 tokens de decode; rodar com e sem
   `CITRON_NO_LINKS=1` e comparar com `cmp`); `bench-decode-split.rb` (tempos
-  por token de `decode_token`/`sample_logits`/`Vocab.piece` via wrapper).
+  por token de `decode_token`/`sample_logits`/`Vocab.piece` via wrapper);
+  `gen-logits-dump.rb <out>` (logits de 3 tokens de decode, para A/B bit-exato
+  entre commits com `cmp`); `bench-iq-table.rb [label path.spv ...]` (MoE
+  gate/up com tabelas IQ reais e pesos aleatórios);
+  `bench-long-ctx.rb` (`CTX=N`: prefill em lote + decode a várias posições);
+  `profile-long.rb`; `bench-attn.rb`/`bench-attn2.rb` (attn isolado, decode e
+  lote); `test-attn-split.rb` (attn_split+combine, nsplit 1..16);
+  `check-attn-splits.rb <out> <splits> <pos>` (força o `ATTN_SPLITS`).
 - F1/F2: `gen-cache-check{,2,3,4}.rb`, `gen-prefill-check{,2,3,4,5}.rb`,
   `gen-prefill-cache-check.rb`, `gen-prefill-bench.rb` (`BATCH=N`),
   `gen-prefill-decode-bench.rb`, `gen-arena-size.rb`, `gen.rb`, `gen-dump-ops.rb`,
@@ -428,25 +483,31 @@ Scripts em `build/` (gitignored, recriáveis):
 
 ## 5. Próximos passos sugeridos (ordem)
 
-1. **Decodificadores IQ1_S/IQ2** (`moe_gate_up_situ` = 110 ms/passe, 33% do
-   passe de 128): tabelas de grid com thrash de L1 (IQ1_S 16 KB @ 124 GB/s).
-   Candidatos: ler o par de words do grid com uma carga de 64 bits, reduzir
-   `ksigns`/`negate_bytes`, tabela em shared (só vale para o caminho em lote,
-   onde cada WG faz milhares de lookups).
+1. **Atenção no lote em contexto longo** (prefill de 8192 tokens = 60,7 s, ~2/3
+   é atenção; o decode já está resolvido com os splits): o lote tem 3072 WGs
+   (paralelismo sobrando) mas continua com os K lidos sem coalescer (1 lane por
+   chave, 64 words de stride) — `bench-attn2.rb` mostra 1,66 ms por dispatch
+   (rows=128, pos=127) e 7,75 ms com 1024 chaves. Um staging em shared pequeno
+   (16–32 chaves por bloco, para não derrubar a ocupação — 16,6 KB por WG
+   reduziu a ocupação e piorou: 10,5 ms) ou um layout de K/V transposto no
+   próprio `attn_prep` (K por posição já é contíguo; o problema é o padrão de
+   acesso das 64 lanes) são os candidatos.
 2. **WMMA/cooperative matrix** (gfx11/gfx12) para `quant_matvec_tiled`/MoE — o
    ganho restante de 5–10×. Começar com um spike em 1 kernel (ex.: IQ4_NL/Q8_0,
    seguindo `qwen4_iq4_matrix_prompt.comp`/`tile_dot.glsl`), medindo contra o
    caminho por chunk antes de generalizar; atenção ao layout: o Inkling2 lê os
    blocos GGUF crus (o Qwen4 repacka os pesos em tiles no load).
-3. **Atenção para contexto longo**: perfil com prompt N=2048+
-   (`build/profile-ops.rb` com `PROMPT=...`) para medir `attn_rows` (4,2% no
-   passe curto, cresce O(n_keys)); depois tiled/flash-like (blocos de 256 já
-   existem em `attn_rows`).
-4. **Decode: menos despachos** (1619/token, ~10 µs cada, GPU ~16,5 ms):
-   candidatos são `rmsnorm_q` 153, `mix` 120, `f32matvec_tiled` 144, `l2clip`
-   144, `conv` 192 — fusões preservando a ordem de soma (A/B com logits
-   bit-idênticos). `mix` ainda gasta ~0,021 ms por dispatch de 1–4 WGs mesmo
-   depois da reescrita (latência de WG único).
+3. **MoE em lote: custo por job** (`moe_gate_up_situ` 110 ms + `moe_down` 65 ms
+   = 54% do passe): medido com tabelas reais (`build/bench-iq-table.rb`), as
+   buscas nas grades são 17–28% e as cargas de qx 21% — o resto é o par
+   dp4a/float por job. Bloquear 2–4 linhas de saída por WG (reusar as cargas de
+   qx e a decodificação entre linhas) é o candidato natural; `noqx`/`notbl`
+   experimentais foram 23%/17% mais rápidos.
+4. **Decode: menos despachos** (1339/token, ~10 µs cada): `conv` 192 (fundir
+   k_conv + v_conv em 1 dispatch, -48), `rmsnorm_q` 153, `f32matvec_tiled` 144,
+   `mix` 120, `control_gf`+`rmsnorm2` 96 cada, `router_topk` 48 (`moe_combine`
+   → conv do ffn post também é -48). Cada fusão validada com
+   `build/gen-logits-dump.rb` + `cmp` contra o HEAD anterior.
 5. Opcional: sampling em C (argmax/top-k no ext nativo — hoje 4,4 ms/token em
    Ruby, já foi 11,7), `quantize_x` do `act` do MoE (0,2 ms/token).
 6. Depois: F4 (KV Q8_0 + Hadamard → 1M), F5 (DSpark), F6 (visão), F7
@@ -521,6 +582,24 @@ Scripts em `build/` (gitignored, recriáveis):
 - **`prepare!`/`upload!`/`record!`** separados: links precisam dos
   `local_buffer` de todos os grupos antes de gravar schedules.
 - **`f32matmul`** só para linhas > 4096 (o tiled é ~7× mais rápido em 2304×64).
+- **Atenção em splits (`attn_split` + `attn_combine`)**: `attn_split` tem grade
+  `rows * N_HEAD * n_split` e grava parciais `[m][l][acc[head_dim]]` em
+  `partials`; o decode usa `n_split = ATTN_SPLITS` (8) e o lote 1. Com
+  `n_blocks <= n_split` os splits ociosos têm `l=0, m=-3.4e38` e o combine é a
+  identidade → mesmo resultado bit a bit do kernel antigo (prefill × decode
+  exato até 1024 chaves); acima disso a saída difere ~4e-6 (MoE amplifica para
+  ~10% nos logits, top-1/top-5 preservados). O gate + Q8 moram no
+  `attn_combine` (`sigmoid_mul`, `sigmoid_mul_q`, `l2clip`, `kv_store`,
+  `add_scaled` e `attn_rows` foram removidos).
+- **Marcas de captura**: `attn_out-<slot>` e `ffn_out-<slot>` agora são os
+  valores **pós-soma do residual** (o add está dentro do `conv`), e
+  `CITRI_INK_CAPTURE` deixa de ver o antigo buffer intermediário.
+- **Medições de kernel isolado**: dados de preenchimento com 0x11 geram NaN/Inf
+  em half e desviam o resultado (use padrões finitos); `build/bench-kernels.rb`
+  não carrega `build/iq-tables.bin` (as tabelas ficam zeradas → todos os lanes
+  leem a mesma entrada da grade; use `build/bench-iq-table.rb` para os tipos IQ).
+  GPUs com só 24 WGs (decode) medem latência; compare variantes sempre em
+  sequência (A/B no mesmo processo) porque a carga externa varia.
 - **Links de dispositivo e slots de saída**: `@output_slots` guarda um slot por
   passe nos grupos de loop (`@alt_output` agora vale também para rows==1);
   `output_offset_for(pass)` indexa esses slots e os links com delta (`-1` para
