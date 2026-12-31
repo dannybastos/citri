@@ -8,9 +8,10 @@
 // Routed expert down projection with the cooperative matrix 16x16x16 int8
 // shape (batched expert path; decode keeps moe_down's per-(row pair, job)
 // kernel). One workgroup of 256 threads (8 wave32 subgroups = 4 row groups x
-// 2 token-tile halves) computes 64 output rows for up to 32 jobs of one
-// expert; grid = (rows / 64) * n_expert, each workgroup loops the expert's job
-// tiles. Weight chunks (2 per stage) are decoded into shared int8 tiles and
+// 2 job-tile halves of 16) computes 64 output rows for up to 32 jobs of one
+// expert; grid = (rows / 64) * n_expert, each workgroup loops the expert's
+// job tiles. The second 16-job half skips its matrix work when the expert has
+// no jobs there (the routed experts average ~8 jobs in a 128-row batch). Weight chunks (2 per stage) are decoded into shared int8 tiles and
 // multiplied against the jobs' Q8_0 activation records of the down input; the
 // chunk scaling dx*(dot(f, (lo, hi)) - m*bsum) is applied in the epilogue.
 layout(local_size_x=256) in;
@@ -72,6 +73,7 @@ void main() {
             sj[tid] = w[p.order + e * p.stride + idx];
         }
         barrier();
+        bool live = at + tg * 16u < cnt;
         float acc_0 = 0.0, acc_1 = 0.0, acc_2 = 0.0, acc_3 = 0.0;
         float acc_4 = 0.0, acc_5 = 0.0, acc_6 = 0.0, acc_7 = 0.0;
         for (uint c0 = 0u; c0 < chunks; c0 += CHUNK_STAGE) {
@@ -101,7 +103,7 @@ void main() {
                 sab[cc * 32u + tk] = int(w[q + 9u]);
             }
             barrier();
-            for (uint cc = 0u; cc < nst; ++cc) {
+            for (uint cc = 0u; live && cc < nst; ++cc) {
                 float lo0, lo1, lo2, lo3, lo4, lo5, lo6, lo7;
                 float hi0, hi1, hi2, hi3, hi4, hi5, hi6, hi7;
                 LOAD_HALF(lo, 0u)

@@ -15,14 +15,14 @@ class Citri::Engine::Inkling2::RX7900XTX
       softcap fill_zero quantize_x quant_matvec_tiled f32matvec_tiled
       attn_prep attn_split attn_combine f32matmul moe_plan moe_gate_up_situ moe_down
       moe_gate_up_situ_wmma moe_down_wmma
-      quant_matvec_list quant_matvec_wmma
+      quant_matvec_list quant_matvec_list_wmma quant_matvec_wmma
       rmsnorm_q rmsnorm2 control_gf
     ].freeze
     # Kernels that index cooperative-matrix accumulator fragments by hand and
     # therefore need the device's fragment layout: they are registered with
     # Compute.add_matrix_kernel (wave32) and have a -DRDNA4_ACC build under
     # build/inkling2/rdna4 for gfx12 (matrix_layout 2); gfx11 uses build/inkling2.
-    MATRIX_SHADERS = %w[quant_matvec_wmma moe_gate_up_situ_wmma moe_down_wmma].freeze
+    MATRIX_SHADERS = %w[quant_matvec_wmma quant_matvec_list_wmma moe_gate_up_situ_wmma moe_down_wmma].freeze
     QTYPE_IDS = {
       'Q8_0' => 8, 'IQ4_NL' => 20, 'Q2_0' => 42, 'Q4_K' => 12, 'Q5_K' => 13, 'Q6_K' => 14,
       'IQ4_XS' => 23, 'IQ2_XXS' => 16, 'IQ2_XS' => 17, 'IQ2_S' => 22, 'IQ3_XXS' => 18,
@@ -378,12 +378,20 @@ class Citri::Engine::Inkling2::RX7900XTX
                  ['dyn_v', 'attn_v_conv_proj.weight', 2]]
       }.freeze
 
-      # Static descriptor table for the fused projections (quant_matvec_list):
-      # five words per job ([weight, rows, row_start, qtype, row_bytes]);
-      # @fusion[(phys, input_idx)] = [first entry, job count, total rows].
+      # Static descriptor tables for the fused projections (quant_matvec_list
+      # and, for batched rows with cooperative matrix cores,
+      # quant_matvec_list_wmma). Five words per job: [weight, rows, start,
+      # qtype, row_bytes], where `start` is the cumulative row index for
+      # quant_matvec_list and the cumulative 64-row tile index for the WMMA
+      # kernel. Three tables: all jobs (decode and fallback), the integer-type
+      # jobs (WMMA) and the scalar/F16/BF16 jobs (the list kernel's scalar
+      # path). @fusion*[(phys, kind, input_idx)] = [first entry, job count,
+      # total rows or tiles, job keys in table order].
       def allocate_fusion_desc
         words = []
         @fusion = {}
+        @fusion_wmma = {}
+        @fusion_scalar = {}
         @layers.each do |phys|
           kinds = @model.swa_physical?(phys) ? %i[swa swa_loop] : %i[global]
           kinds.each do |kind|
@@ -396,6 +404,23 @@ class Citri::Engine::Inkling2::RX7900XTX
                 total += info[:rows]
               end
               @fusion[[phys, kind, input_idx]] = [base, list.size, total]
+              ints, scals = list.partition { |_key, name, _| fast_quant?(layer_tensor(phys, name)) }
+              wbase = words.size / 5
+              wtiles = 0
+              ints.each do |_key, name, _|
+                info = layer_tensor(phys, name)
+                words.concat([info[:offset], info[:rows], wtiles, QTYPE_IDS.fetch(info[:type]), info[:row_bytes]])
+                wtiles += (info[:rows] + 63) / 64
+              end
+              @fusion_wmma[[phys, kind, input_idx]] = [wbase, ints.size, wtiles, ints.map(&:first)]
+              sbase = words.size / 5
+              stotal = 0
+              scals.each do |_key, name, _|
+                info = layer_tensor(phys, name)
+                words.concat([info[:offset], info[:rows], stotal, QTYPE_IDS.fetch(info[:type]), info[:row_bytes]])
+                stotal += info[:rows]
+              end
+              @fusion_scalar[[phys, kind, input_idx]] = [sbase, scals.size, stotal, scals.map(&:first)]
             end
           end
         end
@@ -716,12 +741,31 @@ class Citri::Engine::Inkling2::RX7900XTX
         outs = ATTN_JOBS.fetch(kind).map { |key, name, idx| [key, name, idx, layer_tensor(phys, name)] }
         outs.each { |o| o << s.alloc(rows * o[3][:rows]) }
         out = {}
+        wmma = rows > 1 && @matrix_cores
         outs.group_by { |o| o[2] }.sort.each do |input_idx, list|
-          base, count, total = @fusion.fetch([phys, kind, input_idx])
-          qx = list.any? { |o| fast_quant?(o[3]) } ? quantize_input(s, inputs[input_idx], EMBED) : 0
-          params = [inputs[input_idx], qx, @tables_offset, @desc_offset, base, count, EMBED, rows] +
-                   list.map { |o| o[4] }
-          s.emit('quant_matvec_list', params, total)
+          x = inputs[input_idx]
+          qx = list.any? { |o| fast_quant?(o[3]) } ? quantize_input(s, x, EMBED) : 0
+          if wmma && qx.positive?
+            # Integer jobs on the cooperative-matrix list kernel (64 rows x 32
+            # tokens per workgroup), the scalar/F16/BF16 jobs on the list
+            # kernel's scalar path.
+            base, count, tiles, keys = @fusion_wmma.fetch([phys, kind, input_idx])
+            if count.positive?
+              offs = keys.map { |k| list.find { |o| o[0] == k }[4] }
+              params = [x, qx, @tables_offset, @desc_offset, base, count, EMBED, rows] + offs
+              s.emit('quant_matvec_list_wmma', params, tiles * ((rows + 31) / 32))
+            end
+            sbase, scount, stotal, skeys = @fusion_scalar.fetch([phys, kind, input_idx])
+            if scount.positive?
+              soffs = skeys.map { |k| list.find { |o| o[0] == k }[4] }
+              params = [x, qx, @tables_offset, @desc_offset, sbase, scount, EMBED, rows] + soffs
+              s.emit('quant_matvec_list', params, stotal)
+            end
+          else
+            base, count, total = @fusion.fetch([phys, kind, input_idx])
+            params = [x, qx, @tables_offset, @desc_offset, base, count, EMBED, rows] + list.map { |o| o[4] }
+            s.emit('quant_matvec_list', params, total)
+          end
           list.each { |o| out[o[0]] = o[4] }
         end
         out

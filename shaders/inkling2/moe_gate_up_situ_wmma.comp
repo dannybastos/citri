@@ -8,9 +8,12 @@
 // Routed expert gate/up + SITU with the cooperative matrix 16x16x16 int8
 // shape (batched expert path; decode keeps moe_gate_up_situ's per-(row, job)
 // kernel). One workgroup of 256 threads (8 wave32 subgroups = 4 row groups x
-// 2 token-tile halves) computes 64 output rows of n_ff for up to 32 jobs of one
-// expert; grid = (n_ff / 64) * n_expert, each workgroup loops the expert's job
-// tiles. Weight chunks (2 per stage: gate and up rows) are decoded into shared
+// 2 job-tile halves of 16) computes 64 output rows of n_ff for up to 32 jobs
+// of one expert; grid = (n_ff / 64) * n_expert, each workgroup loops the
+// expert's job tiles. The routed experts average ~8 jobs per expert in a
+// 128-row batch, so the second 16-job half usually has no jobs and its
+// subgroups skip the matrix work (keeping all 256 threads for the weight
+// decode, which is shared by both halves). Weight chunks (2 per stage: gate and up rows) are decoded into shared
 // int8 tiles and multiplied against the Q8_0 activation records of the jobs'
 // tokens; the chunk scaling dx*(dot(f, (lo, hi)) - m*bsum) is applied in the
 // epilogue, so the values match the integer chunk kernel to float rounding.
@@ -33,15 +36,14 @@ layout(push_constant) uniform P {
 #define ACC_ROW(e, lane) (2u * (e) + ((lane) >> 4u))
 #endif
 const uint CHUNK_STAGE = 2u;   // chunks per shared stage (gate + up)
-const uint N_EXPERT = 128u;
 shared uint sg[CHUNK_STAGE * 64 * 8];   // gate weight chunks
 shared uint su[CHUNK_STAGE * 64 * 8];   // up weight chunks
 shared float sf[CHUNK_STAGE * 64 * 4];  // [gate fx, gate fy, up fx, up fy]
 shared float sm[CHUNK_STAGE * 64 * 2];  // [gate m, up m]
-shared uint sa[CHUNK_STAGE * 32 * 8];   // activation records
+shared uint sa[CHUNK_STAGE * 32 * 8];   // activation records (2 tiles of 16)
 shared float sad[CHUNK_STAGE * 32];
 shared int sab[CHUNK_STAGE * 32];
-shared uint sj[32];                     // job indices of the token tile
+shared uint sj[32];                     // job indices of the token window
 // One element of the epilogue: gate and up accumulate with their own scales.
 #define GU_ACC(e) { \
     uint row_ = rg * 16u + ACC_ROW(e, lane); \
@@ -84,12 +86,13 @@ void main() {
             sj[tid] = w[p.order + e * p.stride + idx];
         }
         barrier();
+        bool live = at + tg * 16u < cnt;
         float ga_0 = 0.0, ga_1 = 0.0, ga_2 = 0.0, ga_3 = 0.0, ga_4 = 0.0, ga_5 = 0.0, ga_6 = 0.0, ga_7 = 0.0;
         float ua_0 = 0.0, ua_1 = 0.0, ua_2 = 0.0, ua_3 = 0.0, ua_4 = 0.0, ua_5 = 0.0, ua_6 = 0.0, ua_7 = 0.0;
         for (uint c0 = 0u; c0 < chunks; c0 += CHUNK_STAGE) {
             uint nst = min(CHUNK_STAGE, chunks - c0);
             {
-                // threads 0..127 decode gate (2 chunks x 64 rows), 128..255 up
+                // 256 threads decode 2 chunks x 64 rows x 2 (gate, up)
                 uint which = tid >> 7u;
                 uint row = (tid >> 1u) & 63u;
                 uint cc = tid & 1u;
@@ -124,7 +127,7 @@ void main() {
                 sab[cc * 32u + tk] = int(w[q + 9u]);
             }
             barrier();
-            for (uint cc = 0u; cc < nst; ++cc) {
+            for (uint cc = 0u; live && cc < nst; ++cc) {
                 float glo0, glo1, glo2, glo3, glo4, glo5, glo6, glo7;
                 float ghi0, ghi1, ghi2, ghi3, ghi4, ghi5, ghi6, ghi7;
                 float ulo0, ulo1, ulo2, ulo3, ulo4, ulo5, ulo6, ulo7;

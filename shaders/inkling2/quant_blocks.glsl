@@ -91,17 +91,25 @@ uint quant_block_bytes(uint qtype) {
     }
 }
 
+// F16/BF16 blocks read two elements per 32-bit weight word (the old per-element
+// u16_at cost two byte loads each; the blocks are 64 bytes and word aligned):
+// same accumulation order, ~3x fewer loads.
 float f16_block(uint base, uint xbase) {
     float sum = 0.0;
-    for (uint i = 0u; i < 32u; ++i) sum += half_at(base + 2u * i) * f32_at(xbase + i);
+    for (uint k = 0u; k < 16u; ++k) {
+        vec2 hv = unpackHalf2x16(u32_at(base + 4u * k));
+        sum += hv.x * f32_at(xbase + 2u * k);
+        sum += hv.y * f32_at(xbase + 2u * k + 1u);
+    }
     return sum;
 }
 
 float bf16_block(uint base, uint xbase) {
     float sum = 0.0;
-    for (uint i = 0u; i < 32u; ++i) {
-        uint bits = u16_at(base + 2u * i) << 16u;
-        sum += uintBitsToFloat(bits) * f32_at(xbase + i);
+    for (uint k = 0u; k < 16u; ++k) {
+        uint v = u32_at(base + 4u * k);
+        sum += uintBitsToFloat(v << 16u) * f32_at(xbase + 2u * k);
+        sum += uintBitsToFloat(v & 0xffff0000u) * f32_at(xbase + 2u * k + 1u);
     }
     return sum;
 }
