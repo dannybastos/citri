@@ -658,7 +658,7 @@ class Citri::Engine::Inkling2::RX7900XTX
         s.emit('moe_down', [down_info[:offset], scratch[:act], scratch[:down], EMBED, down_info[:cols],
                             QTYPE_IDS.fetch(down_info[:type]), down_info[:row_bytes], down_info[:expert_stride_bytes],
                             order, scratch[:counts], @tables_offset, rows, qx_act],
-               decode ? EMBED * N_USED : EMBED)
+               decode ? (EMBED / 2) * N_USED : EMBED / 2)
         s.emit('moe_combine', [scratch[:down], weights, moe, EMBED, N_USED, rows * EMBED], (rows * EMBED + 63) / 64)
       end
 

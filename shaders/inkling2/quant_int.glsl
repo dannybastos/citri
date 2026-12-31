@@ -244,14 +244,36 @@ void load_chunk(uint qtype, uint base, uint c, out Chunk ch) {
     }
 }
 
-// The chunk dot against the activation chunk at qxbase (includes the weight
-// scales in ch.f/ch.m and the activation scale at qxbase).
+// The activation Q8_0 record of one chunk (the 10 words quantize_x writes):
+// loaded once and dotted against several weight chunks, so row-blocked kernels
+// read it once per tile instead of once per output row. All fields are named
+// scalars (INKLING2.md lesson 17/18).
+struct Qx {
+    uint w0, w1, w2, w3, w4, w5, w6, w7;
+    float dx;
+    int bsum;
+};
+
+void load_qx(uint qxbase, out Qx q) {
+    q.dx = f32_at(qxbase);
+    q.w0 = w[qxbase + 1u]; q.w1 = w[qxbase + 2u]; q.w2 = w[qxbase + 3u]; q.w3 = w[qxbase + 4u];
+    q.w4 = w[qxbase + 5u]; q.w5 = w[qxbase + 6u]; q.w6 = w[qxbase + 7u]; q.w7 = w[qxbase + 8u];
+    q.bsum = int(w[qxbase + 9u]);
+}
+
+// The chunk dot against a loaded activation record (includes the weight scales
+// in ch.f/ch.m and the activation scale in q.dx).
+float chunk_dot_q(in Chunk ch, in Qx q) {
+    int lo = dotPacked4x8EXT(int(ch.c0), int(q.w0)) + dotPacked4x8EXT(int(ch.c1), int(q.w1)) +
+             dotPacked4x8EXT(int(ch.c2), int(q.w2)) + dotPacked4x8EXT(int(ch.c3), int(q.w3));
+    int hi = dotPacked4x8EXT(int(ch.c4), int(q.w4)) + dotPacked4x8EXT(int(ch.c5), int(q.w5)) +
+             dotPacked4x8EXT(int(ch.c6), int(q.w6)) + dotPacked4x8EXT(int(ch.c7), int(q.w7));
+    return q.dx * (dot(ch.f, vec2(float(lo), float(hi))) - ch.m * float(q.bsum));
+}
+
+// The chunk dot against the activation chunk at qxbase.
 float chunk_dot(in Chunk ch, uint qxbase) {
-    float dx = f32_at(qxbase);
-    int bsum = int(w[qxbase + 9u]);
-    int lo = dotPacked4x8EXT(int(ch.c0), int(w[qxbase + 1u])) + dotPacked4x8EXT(int(ch.c1), int(w[qxbase + 2u])) +
-             dotPacked4x8EXT(int(ch.c2), int(w[qxbase + 3u])) + dotPacked4x8EXT(int(ch.c3), int(w[qxbase + 4u]));
-    int hi = dotPacked4x8EXT(int(ch.c4), int(w[qxbase + 5u])) + dotPacked4x8EXT(int(ch.c5), int(w[qxbase + 6u])) +
-             dotPacked4x8EXT(int(ch.c6), int(w[qxbase + 7u])) + dotPacked4x8EXT(int(ch.c7), int(w[qxbase + 8u]));
-    return dx * (dot(ch.f, vec2(float(lo), float(hi))) - ch.m * float(bsum));
+    Qx q;
+    load_qx(qxbase, q);
+    return chunk_dot_q(ch, q);
 }
