@@ -1,0 +1,76 @@
+#version 460
+// Merges the key splits of attn_split (log-sum-exp combine of the partials),
+// applies the sigmoid gate of the attention output and, when qx != 0, writes
+// its Q8_0 records (10 words per 32 columns: the old sigmoid_mul_q arithmetic,
+// block for block). One workgroup per (token row, query head), 64 threads.
+// With n_split == 1 the combine is the identity on (m, l, acc) and the gated
+// output is bit-identical to the single-workgroup attention kernel.
+layout(local_size_x=64) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform P {
+    uint partials, n_split, n_head, head_dim, gate, gated, qx;
+} p;
+#include "common.glsl"
+const uint PART = 130u;   // [m][l][acc * head_dim]
+shared float sh_out[128];
+shared float sh_blk[128];
+shared float sh_scale[32];
+void main() {
+    uint gid = gl_WorkGroupID.x;
+    uint h = gid % p.n_head;
+    uint row = gid / p.n_head;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = p.partials + (row * p.n_head + h) * p.n_split * PART;
+    float m = -3.4e38;
+    for (uint s = 0u; s < p.n_split; ++s) m = max(m, f32_at(base + s * PART));
+    if (tid < p.n_split) sh_scale[tid] = exp(f32_at(base + tid * PART) - m);
+    barrier();
+    float l = 0.0;
+    for (uint s = 0u; s < p.n_split; ++s) l += f32_at(base + s * PART + 1u) * sh_scale[s];
+    for (uint d = tid; d < p.head_dim; d += 64u) {
+        float acc = 0.0;
+        for (uint s = 0u; s < p.n_split; ++s)
+            acc += f32_at(base + s * PART + 2u + d) * sh_scale[s];
+        sh_out[d] = acc / l;
+    }
+    barrier();
+    uint obase = p.gated + (row * p.n_head + h) * p.head_dim;
+    uint gbase = p.gate + (row * p.n_head + h) * p.head_dim;
+    if (p.qx == 0u) {
+        for (uint d = tid; d < p.head_dim; d += 64u) {
+            float gate = 1.0 / (1.0 + exp(-f32_at(gbase + d)));
+            w[obase + d] = floatBitsToUint(sh_out[d] * gate);
+        }
+        return;
+    }
+    // One thread per 32-element block of the head (4 for head_dim 128): the
+    // serial amax pass and the four-byte word packing are the same arithmetic
+    // as sigmoid_mul_q (amax over 0..31, then clamp+round per element).
+    if (tid < p.head_dim / 32u) {
+        uint blk = tid;
+        uint bb = blk * 32u;
+        float amax = 0.0;
+        for (uint i = 0u; i < 32u; ++i) {
+            float gate = 1.0 / (1.0 + exp(-f32_at(gbase + bb + i)));
+            float v = sh_out[bb + i] * gate;
+            w[obase + bb + i] = floatBitsToUint(v);
+            sh_blk[blk * 32u + i] = v;
+            amax = max(amax, abs(v));
+        }
+        float d = amax / 127.0;
+        float id = amax > 0.0 ? 127.0 / amax : 0.0;
+        uint q0 = p.qx + ((row * p.n_head + h) * (p.head_dim / 32u) + blk) * 10u;
+        w[q0] = floatBitsToUint(d);
+        int tot = 0;
+        for (uint k = 0u; k < 8u; ++k) {
+            uint word = 0u;
+            for (uint i = 0u; i < 4u; ++i) {
+                int q = int(round(clamp(sh_blk[blk * 32u + 4u * k + i] * id, -127.0, 127.0)));
+                tot += q;
+                word |= (uint(q) & 255u) << (8u * i);
+            }
+            w[q0 + 1u + k] = word;
+        }
+        w[q0 + 9u] = uint(tot);
+    }
+}

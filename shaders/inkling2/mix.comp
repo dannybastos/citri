@@ -6,10 +6,11 @@
 // subgroup-clustered reduction per state replace the old serial 64-entry sum
 // in lane 0 (mix was 15% of decode at 69 us/dispatch).
 // The d loop is the outer one with one accumulator pair per state (named
-// scalars, INKLING2.md lesson 18): the old nested state/d loop made the nine
-// element loads of each state a serial dependency chain in the decode (one
-// workgroup, 45 sequential loads -> 9 rounds of independent loads) and read
-// the query vector once per state.
+// scalars, INKLING2.md lesson 18) and is unrolled by two elements per
+// iteration (d and d + 256): the decode grid is one workgroup per query, so
+// the kernel is latency bound and the two loads of an iteration issue together
+// (the accumulation order per thread stays ascending, so the values do not
+// change).
 layout(local_size_x=256) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform P {
@@ -29,11 +30,18 @@ shared float red_ss[5 * 8];
 shared float red_dot[5 * 8];
 shared float coef[5];
 
-// One state's (sum of squares, dot) accumulation for the element d, and the
+// One state's (sum of squares, dot) accumulation for the element d, the pair
+// variant (d then d + 256, the same order as two single steps) and the
 // subgroup-clustered reduction into the shared partials.
 #define MIX_ACC(i, ss, dt) if (p.n_states > (i)) { \
     float sv_ = f32_at(state_offset(i) + row_off + d); \
     ss += sv_ * sv_; dt += sv_ * qv; }
+#define MIX_ACC2(i, ss, dt) if (p.n_states > (i)) { \
+    uint so_ = state_offset(i) + row_off + d; \
+    float a_ = f32_at(so_); \
+    float b_ = f32_at(so_ + 256u); \
+    ss += a_ * a_; dt += a_ * qv; \
+    ss += b_ * b_; dt += b_ * qv2; }
 #define MIX_WAVE(i, ss, dt) if (p.n_states > (i)) { \
     float ss_w = subgroupClusteredAdd(ss, 32); \
     float dot_w = subgroupClusteredAdd(dt, 32); \
@@ -62,7 +70,16 @@ void main() {
     uint qo = p.query + q * n;
     float ss0 = 0.0, ss1 = 0.0, ss2 = 0.0, ss3 = 0.0, ss4 = 0.0;
     float dt0 = 0.0, dt1 = 0.0, dt2 = 0.0, dt3 = 0.0, dt4 = 0.0;
-    for (uint d = tid; d < n; d += 256u) {
+    uint d = tid;
+    for (; d + 256u < n; d += 512u) {
+        float qv = f32_at(qo + d), qv2 = f32_at(qo + d + 256u);
+        MIX_ACC2(0, ss0, dt0)
+        MIX_ACC2(1, ss1, dt1)
+        MIX_ACC2(2, ss2, dt2)
+        MIX_ACC2(3, ss3, dt3)
+        MIX_ACC2(4, ss4, dt4)
+    }
+    if (d < n) {
         float qv = f32_at(qo + d);
         MIX_ACC(0, ss0, dt0)
         MIX_ACC(1, ss1, dt1)
@@ -100,11 +117,23 @@ void main() {
         if (p.n_states > 4u) coef[4] = (e4 / total) * coef[4];
     }
     barrier();
+    // The output sum keeps the ascending state order (bit-identical to the
+    // loop over i); the state coefs are read once into registers.
+    float c0 = p.n_states > 0u ? coef[0] : 0.0;
+    float c1 = p.n_states > 1u ? coef[1] : 0.0;
+    float c2 = p.n_states > 2u ? coef[2] : 0.0;
+    float c3 = p.n_states > 3u ? coef[3] : 0.0;
+    float c4 = p.n_states > 4u ? coef[4] : 0.0;
     uint obase = p.outv + (q * p.rows + row) * n;
-    for (uint d = tid; d < n; d += 256u) {
-        float outv = 0.0;
-        for (uint i = 0u; i < p.n_states; ++i)
-            outv += coef[i] * f32_at(state_offset(i) + row_off + d);
-        w[obase + d] = floatBitsToUint(outv);
+#define MIX_OUT(dst, dd) { \
+    float outv = 0.0; \
+    if (p.n_states > 0u) outv += c0 * f32_at(p.s0 + row_off + (dd)); \
+    if (p.n_states > 1u) outv += c1 * f32_at(p.s1 + row_off + (dd)); \
+    if (p.n_states > 2u) outv += c2 * f32_at(p.s2 + row_off + (dd)); \
+    if (p.n_states > 3u) outv += c3 * f32_at(p.s3 + row_off + (dd)); \
+    if (p.n_states > 4u) outv += c4 * f32_at(p.s4 + row_off + (dd)); \
+    w[dst] = floatBitsToUint(outv); }
+    for (uint e = tid; e < n; e += 256u) {
+        MIX_OUT(obase + e, e)
     }
 }

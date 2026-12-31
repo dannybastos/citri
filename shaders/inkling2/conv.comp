@@ -1,11 +1,13 @@
 #version 460
 // Causal short-conv (k=4) per channel with the state kept in three history
 // slices. rows sequential token rows share the state: cur/out are [rows *
-// channels], the dynamic taps (global layers) [rows * n_heads * 4].
+// channels], the dynamic taps (global layers) [rows * n_heads * 4]. With addv
+// the output is the residual sum of the caller's buffer and the conv value
+// (the old separate `add_scaled` dispatch for the attention and FFN residuals).
 layout(local_size_x=64) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform P {
-    uint cur, outv, weight, state, ch_offset, channels, dyn, n_heads, inv_bits, state_stride, rows;
+    uint cur, outv, weight, state, ch_offset, channels, dyn, n_heads, inv_bits, state_stride, rows, addv;
 } p;
 #include "common.glsl"
 void main() {
@@ -36,7 +38,9 @@ void main() {
             conv += f32_at(tb + 2u) * past1;
             conv += f32_at(tb + 3u) * past0;
         }
-        w[p.outv + r * p.channels + ch] = floatBitsToUint((cur + conv) * inv);
+        float val = (cur + conv) * inv;
+        if (p.addv != 0u) val = f32_at(p.addv + r * p.channels + ch) + val;
+        w[p.outv + r * p.channels + ch] = floatBitsToUint(val);
         past0 = past1;
         past1 = past2;
         past2 = cur;

@@ -11,9 +11,10 @@ class Citri::Engine::Inkling2::RX7900XTX
   # between groups.
   class Graph
     SHADERS = %w[
-      rmsnorm f32matvec quant_matvec l2clip conv mix control_apply router_topk situ
-      kv_store sigmoid_mul add_scaled softcap fill_zero quantize_x quant_matvec_tiled f32matvec_tiled
-      attn_rows f32matmul moe_plan moe_gate_up_situ moe_down moe_combine quant_matvec_list rmsnorm_q rmsnorm2 control_gf sigmoid_mul_q
+      rmsnorm f32matvec quant_matvec conv mix control_apply router_topk situ
+      softcap fill_zero quantize_x quant_matvec_tiled f32matvec_tiled
+      attn_prep attn_split attn_combine f32matmul moe_plan moe_gate_up_situ moe_down moe_combine quant_matvec_list
+      rmsnorm_q rmsnorm2 control_gf
     ].freeze
     QTYPE_IDS = {
       'Q8_0' => 8, 'IQ4_NL' => 20, 'Q2_0' => 42, 'Q4_K' => 12, 'Q5_K' => 13, 'Q6_K' => 14,
@@ -31,6 +32,14 @@ class Citri::Engine::Inkling2::RX7900XTX
     # with global-attention slots.
     KV_SCRATCH_WORDS = 1 << 20
     RING = 1024
+    # Tasks per token row of attn_prep: 24 q clips + 8 k clips + 8 v norms + 24 r clips.
+    ATTN_PREP_TASKS = 2 * N_HEAD + 2 * N_HEAD_KV
+    # Key splits per head of the decode attention (batched rows use one).
+    # 8 measured best at contexts 2k-8k (16 splits read twice the partials in
+    # attn_combine for no gain: 2048 keys = 8 blocks of 256).
+    ATTN_SPLITS = 8
+    # Words per split partial of attn_split: m, l and the head_dim accumulator.
+    ATTN_PART_WORDS = 2 + HEAD_DIM
     N_REL = 16
     N_EXPERT = 128
     N_USED = 8
@@ -603,24 +612,14 @@ class Citri::Engine::Inkling2::RX7900XTX
         out
       end
 
-      def conv(s, cur, info, slot, ch_offset:, channels:, dyn: 0, n_heads: 0, inv: INV5)
+      # The residual add (`add`: offset of the buffer to sum into the conv
+      # result, 0 = none) is fused into the conv kernel, which removes the
+      # separate `add_scaled` dispatch of the attention and FFN residuals.
+      def conv(s, cur, info, slot, ch_offset:, channels:, dyn: 0, n_heads: 0, inv: INV5, out: nil, add: 0)
         rows = s.rows
-        out = s.alloc(rows * channels)
+        out ||= s.alloc(rows * channels)
         s.emit('conv', [cur, out, info[:offset], @conv_base.fetch(slot), ch_offset, channels, dyn, n_heads,
-                        bits(inv), STATE_STRIDE, rows], (channels + 63) / 64)
-        out
-      end
-
-      def l2clip(s, x, scale:, n:, rows:, threshold:, tau_off: 0)
-        batch = s.rows
-        out = s.alloc(batch * rows * n)
-        s.emit('l2clip', [x, out, scale, n, bits(threshold), tau_off, rows], batch * rows)
-        out
-      end
-
-      def add_scaled(s, a, b, n:, sa: 1.0, sb: 1.0, out: nil)
-        out ||= s.alloc(n)
-        s.emit('add_scaled', [a, b, out, n, bits(sa), bits(sb)], (n + 63) / 64)
+                        bits(inv), STATE_STRIDE, rows, add], (channels + 63) / 64)
         out
       end
 
@@ -754,12 +753,24 @@ class Citri::Engine::Inkling2::RX7900XTX
         tau_off = swa ? 0 : @slot_offset[:tau]
         qk_clip = @model.arch('attention.qk_clip')
         rel_clip = @model.arch('attention.relative_clip')
-        qclip = l2clip(s, qraw, scale: layer_tensor(phys, 'attn_q_clip.weight')[:offset], n: HEAD_DIM, rows: N_HEAD,
-                       threshold: qk_clip, tau_off: tau_off)
-        kclip = l2clip(s, kconv, scale: 0, n: HEAD_DIM, rows: N_HEAD_KV, threshold: qk_clip)
-        vnorm = rmsnorm(s, vconv, n: HEAD_DIM, rows: rows * N_HEAD_KV, weight: 0)
-        rclip = l2clip(s, rraw, scale: layer_tensor(phys, 'attn_rel_clip.weight')[:offset], n: N_REL, rows: N_HEAD,
-                       threshold: rel_clip, tau_off: tau_off)
+        kv_base = @kv_base.fetch(slot)
+        ring = @kv_ring.fetch(slot)
+        cap = @kv_cap.fetch(slot)
+        pos = @slot_offset[:pos]
+        # attn_prep fuses the three L2 clips, the value RMSNorm and the F16 K/V
+        # ring store (the old l2clip x3 + rmsnorm + kv_store dispatches). The
+        # shader derives the ring size from tau_off (SWA: no tau, ring RING;
+        # global: tau and a linear cache), so keep both in sync with @kv_ring.
+        raise 'attn_prep expects ring RING iff no tau' if (ring.zero? == tau_off.zero?)
+        qclip = s.alloc(rows * N_HEAD * HEAD_DIM)
+        kclip = s.alloc(rows * N_HEAD_KV * HEAD_DIM)
+        vnorm = s.alloc(rows * N_HEAD_KV * HEAD_DIM)
+        rclip = s.alloc(rows * N_HEAD * N_REL)
+        s.emit('attn_prep', [qraw, qclip, layer_tensor(phys, 'attn_q_clip.weight')[:offset],
+                             kconv, kclip, vconv, vnorm,
+                             rraw, rclip, layer_tensor(phys, 'attn_rel_clip.weight')[:offset],
+                             kv_base, pos, bits(qk_clip), bits(rel_clip), tau_off,
+                             bits(@model.arch('attention.layer_norm_rms_epsilon'))], rows * ATTN_PREP_TASKS)
 
         if rows == 1
           s.marks["Qcur-#{slot}"] = [qclip, N_HEAD * HEAD_DIM]
@@ -767,40 +778,37 @@ class Citri::Engine::Inkling2::RX7900XTX
           s.marks["Vcur-#{slot}"] = [vnorm, N_KV]
           s.marks["Rcur-#{slot}"] = [rclip, N_REL * N_HEAD]
         end
-        kv_base = @kv_base.fetch(slot)
-        ring = @kv_ring.fetch(slot)
-        cap = @kv_cap.fetch(slot)
-        pos = @slot_offset[:pos]
-        # attn_rows serves the decode too (one workgroup per head, online
-        # softmax): one dispatch instead of attn_scores/softmax/values and no
-        # scores scratch traffic.
-        s.emit('kv_store', [kv_base, kclip, vnorm, pos, ring, N_KV, rows], (N_KV + 63) / 64)
-        attn_out = s.alloc(rows * N_HEAD * HEAD_DIM)
-        s.emit('attn_rows', [qclip, rclip, layer_tensor(phys, 'attn_rel_bias.weight')[:offset], sinks,
-                             kv_base, pos, ring, N_HEAD, N_HEAD_KV, HEAD_DIM, RING, N_REL, attn_out, rows],
-               rows * N_HEAD)
+        # attn_split + attn_combine: the attention output is gated and
+        # quantized (the old sigmoid_mul_q dispatch) inside attn_combine, so
+        # the attn_output matvec reads the cached activation. Decode spreads
+        # the key blocks over ATTN_SPLITS workgroups per head (the single
+        # workgroup per head was latency bound at contexts above ~1k keys);
+        # batched rows (parallel over the rows) use one split, where the split
+        # arithmetic is bit-identical to the pre-split kernel.
         gated = s.alloc(rows * N_HEAD * HEAD_DIM)
         attn_out_info = layer_tensor(phys, 'attn_output.weight')
+        qx = 0
         if fast_quant?(attn_out_info)
           qx_blocks = (N_HEAD * HEAD_DIM) / 32
           qx = s.alloc(rows * qx_blocks * 10)
-          s.emit('sigmoid_mul_q', [attn_out, gate_proj, gated, qx, qx_blocks, rows],
-                 (rows * qx_blocks + 63) / 64)
           s.qx_cache[gated] = qx
-        else
-          s.emit('sigmoid_mul', [attn_out, gate_proj, gated, rows * N_HEAD * HEAD_DIM],
-                 (rows * N_HEAD * HEAD_DIM + 63) / 64)
         end
+        n_split = rows == 1 ? ATTN_SPLITS : 1
+        partials = s.alloc(rows * N_HEAD * n_split * ATTN_PART_WORDS)
+        s.emit('attn_split', [qclip, rclip, layer_tensor(phys, 'attn_rel_bias.weight')[:offset], sinks,
+                              kv_base, pos, ring, N_HEAD, N_HEAD_KV, HEAD_DIM, RING, N_REL,
+                              n_split, partials], rows * N_HEAD * n_split)
+        s.emit('attn_combine', [partials, n_split, N_HEAD, HEAD_DIM, gate_proj, gated, qx], rows * N_HEAD)
         wo = matvec(s, attn_out_info, gated, rows: EMBED)
-        attn_conv = conv(s, wo, layer_tensor(phys, 'attn_post_conv.weight'), slot, ch_offset: 2 * N_KV,
-                         channels: EMBED, inv: INV5)
-        s.marks["attn_out-#{slot}"] = [attn_conv, EMBED] if rows == 1
-        if (phys % @model.arch('attn_res.block_size')).zero?
-          blocks << inp_sa
-          cur = attn_conv
-        else
-          cur = add_scaled(s, inp_sa, attn_conv, n: rows * EMBED)
-        end
+        # The attention residual is the conv's fused add: the conv writes the
+        # final `cur` (residual sum) directly, or the block state is pushed
+        # when this layer opens a new residual block.
+        boundary = (phys % @model.arch('attn_res.block_size')).zero?
+        blocks << inp_sa if boundary
+        cur = s.alloc(rows * EMBED)
+        conv(s, wo, layer_tensor(phys, 'attn_post_conv.weight'), slot, ch_offset: 2 * N_KV,
+             channels: EMBED, inv: INV5, out: cur, add: boundary ? 0 : inp_sa)
+        s.marks["attn_out-#{slot}"] = [cur, EMBED] if rows == 1
 
         ffn_inp = cur
         s.marks["ffn_inp-#{slot}"] = [ffn_inp, EMBED] if rows == 1
@@ -828,9 +836,8 @@ class Citri::Engine::Inkling2::RX7900XTX
         moe_batch(s, ffn_norm, ids, weights, moe, phys, rows, moe_scratch)
         s.marks["ffn_moe_out-#{slot}"] = [moe, EMBED] if rows == 1
         ffn_conv = conv(s, moe, layer_tensor(phys, 'ffn_post_conv.weight'), slot, ch_offset: 2 * N_KV + EMBED,
-                        channels: EMBED, inv: INV5)
-        s.marks["ffn_out-#{slot}"] = [ffn_conv, EMBED] if rows == 1
-        s.emit('add_scaled', [ffn_inp, ffn_conv, out, rows * EMBED, bits(1.0), bits(1.0)], (rows * EMBED + 63) / 64)
+                        channels: EMBED, inv: INV5, out: out, add: ffn_inp)
+        s.marks["ffn_out-#{slot}"] = [out, EMBED] if rows == 1
         s.marks["l_out-#{slot}"] = [out, EMBED] if rows == 1
         s.release(held) unless @keep_temporaries
         out

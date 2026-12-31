@@ -1,0 +1,138 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+// Attention head preparation in one dispatch: one workgroup per (token row,
+// task) with 64 tasks per row — 24 query L2 clips, 8 key L2 clips, 8 value
+// RMSNorms, 24 relative L2 clips — plus the F16 K/V ring store of the key and
+// value tasks (the old l2clip x3 + rmsnorm + kv_store dispatches).
+// 256 threads per workgroup: the value task reproduces rmsnorm's 256-thread
+// subgroup-clustered reduction and the clip tasks reproduce l2clip's 64-thread
+// tree on threads 0..63, so every value is bit-identical to the separate
+// kernels.
+// The SWA layers have no tau (tau_off == 0) and a 1024-position ring; the
+// global layers have a tau and a linear cache, so the ring size follows tau_off.
+layout(local_size_x=256) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform P {
+    uint qraw, qclip, qscale, kconv, kclip, vconv, vnorm, rraw, rclip, rscale;
+    uint kv_base, pos, qk_thr, rel_thr, tau_off, eps_bits;
+} p;
+#include "common.glsl"
+const uint N_HEAD = 24u, N_HEAD_KV = 8u, HEAD_DIM = 128u, N_REL = 16u, N_KV = 1024u;
+const uint RING = 1024u, TASKS = 64u;
+shared float red[64];
+shared float red8[8];
+
+// L2 clip of one row (l2clip.comp's arithmetic: sum of squares over the
+// scaled values on threads 0..63, 6-step tree, then the scaled output).
+void clip_task(uint x, uint outv, uint scale, uint n, uint row_idx, uint wrows, uint tau_off, uint thr_bits) {
+    uint tid = gl_LocalInvocationID.x;
+    uint base = x + row_idx * n;
+    uint srow = row_idx % wrows;
+    float ss = 0.0;
+    if (tid < 64u) {
+        for (uint j = tid; j < n; j += 64u) {
+            float v = f32_at(base + j);
+            if (scale != 0u) v *= f32_at(scale + srow * n + j);
+            ss += v * v;
+        }
+        red[tid] = ss;
+    }
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) red[tid] += red[tid + s];
+        barrier();
+    }
+    float threshold = uintBitsToFloat(thr_bits);
+    float norm = sqrt(red[0]);
+    float factor = norm > threshold ? threshold / norm : 1.0;
+    float tauv = tau_off != 0u ? f32_at(tau_off + row_idx / wrows) : 1.0;
+    uint obase = outv + row_idx * n;
+    if (tid < 64u) {
+        for (uint j = tid; j < n; j += 64u) {
+            float v = f32_at(base + j);
+            if (scale != 0u) v *= f32_at(scale + srow * n + j);
+            w[obase + j] = floatBitsToUint(v * factor * tauv);
+        }
+    }
+}
+
+// Key L2 clip (no scale, no tau) plus the packed F16 ring write: one thread
+// per pair of channels.
+void key_task(uint x, uint outv, uint n, uint row_idx, uint ring_word, uint thr_bits) {
+    uint tid = gl_LocalInvocationID.x;
+    uint base = x + row_idx * n;
+    float ss = 0.0;
+    if (tid < 64u) {
+        for (uint j = tid; j < n; j += 64u) {
+            float v = f32_at(base + j);
+            ss += v * v;
+        }
+        red[tid] = ss;
+    }
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) red[tid] += red[tid + s];
+        barrier();
+    }
+    float threshold = uintBitsToFloat(thr_bits);
+    float norm = sqrt(red[0]);
+    float factor = norm > threshold ? threshold / norm : 1.0;
+    uint obase = outv + row_idx * n;
+    if (tid < n / 2u) {
+        uint d = 2u * tid;
+        float v0 = f32_at(base + d) * factor;
+        float v1 = f32_at(base + d + 1u) * factor;
+        w[obase + d] = floatBitsToUint(v0);
+        w[obase + d + 1u] = floatBitsToUint(v1);
+        w[ring_word + tid] = packHalf2x16(vec2(v0, v1));
+    }
+}
+
+// Value RMSNorm without weights (rmsnorm.comp's 256-thread reduction) plus the
+// packed F16 ring write.
+void value_task(uint x, uint outv, uint n, uint row_idx, uint ring_word) {
+    uint tid = gl_LocalInvocationID.x;
+    uint base = x + row_idx * n;
+    float sum = 0.0;
+    for (uint j = tid; j < n; j += 256u) {
+        float v = f32_at(base + j);
+        sum += v * v;
+    }
+    float wsum = subgroupClusteredAdd(sum, 32);
+    if ((tid & 31u) == 0u) red8[tid >> 5] = wsum;
+    barrier();
+    float total = red8[0] + red8[1] + red8[2] + red8[3] + red8[4] + red8[5] + red8[6] + red8[7];
+    float inv = 1.0 / sqrt(total / float(n) + uintBitsToFloat(p.eps_bits));
+    uint obase = outv + row_idx * n;
+    if (tid < n / 2u) {
+        uint d = 2u * tid;
+        float v0 = f32_at(base + d) * inv;
+        float v1 = f32_at(base + d + 1u) * inv;
+        w[obase + d] = floatBitsToUint(v0);
+        w[obase + d + 1u] = floatBitsToUint(v1);
+        w[ring_word + tid] = packHalf2x16(vec2(v0, v1));
+    }
+}
+
+void main() {
+    uint gid = gl_WorkGroupID.x;
+    uint row = gid / TASKS;
+    uint task = gid % TASKS;
+    uint ring = p.tau_off == 0u ? RING : 0u;
+    uint pos = w[p.pos] + row;
+    uint idx = ring > 0u ? pos % ring : pos;
+    uint kv_pos = p.kv_base + idx * N_KV;
+    if (task < N_HEAD) {
+        clip_task(p.qraw, p.qclip, p.qscale, HEAD_DIM, row * N_HEAD + task, N_HEAD, p.tau_off, p.qk_thr);
+    } else if (task < N_HEAD + N_HEAD_KV) {
+        uint kvh = task - N_HEAD;
+        key_task(p.kconv, p.kclip, HEAD_DIM, row * N_HEAD_KV + kvh, kv_pos + kvh * (HEAD_DIM / 2u), p.qk_thr);
+    } else if (task < N_HEAD + 2u * N_HEAD_KV) {
+        uint kvh = task - N_HEAD - N_HEAD_KV;
+        value_task(p.vconv, p.vnorm, HEAD_DIM, row * N_HEAD_KV + kvh,
+                   kv_pos + (N_KV / 2u) + kvh * (HEAD_DIM / 2u));
+    } else {
+        uint head = task - N_HEAD - 2u * N_HEAD_KV;
+        clip_task(p.rraw, p.rclip, p.rscale, N_REL, row * N_HEAD + head, N_HEAD, p.tau_off, p.rel_thr);
+    }
+}
