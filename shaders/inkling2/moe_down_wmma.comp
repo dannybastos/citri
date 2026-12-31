@@ -1,0 +1,126 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+// Routed expert down projection with the cooperative matrix 16x16x16 int8
+// shape (batched expert path; decode keeps moe_down's per-(row pair, job)
+// kernel). One workgroup of 256 threads (8 wave32 subgroups = 4 row groups x
+// 2 token-tile halves) computes 64 output rows for up to 32 jobs of one
+// expert; grid = (rows / 64) * n_expert, each workgroup loops the expert's job
+// tiles. Weight chunks (2 per stage) are decoded into shared int8 tiles and
+// multiplied against the jobs' Q8_0 activation records of the down input; the
+// chunk scaling dx*(dot(f, (lo, hi)) - m*bsum) is applied in the epilogue.
+layout(local_size_x=256) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform P {
+    uint weight, x, outv, rows, cols, qtype, row_bytes, expert_stride_bytes;
+    uint order, counts, tables, stride, qx;
+} p;
+#include "common.glsl"
+#include "quant_blocks.glsl"
+#include "quant_int.glsl"
+#define MAT(T, U) coopmat<T, gl_ScopeSubgroup, 16, 16, U>
+// Accumulator fragment row (wave32): 2*e + lane/16 on gfx11, e + 8*(lane/16)
+// on gfx12 (-DRDNA4_ACC); column = lane % 16 on both.
+#ifdef RDNA4_ACC
+#define ACC_ROW(e, lane) ((e) + 8u * ((lane) >> 4u))
+#else
+#define ACC_ROW(e, lane) (2u * (e) + ((lane) >> 4u))
+#endif
+const uint CHUNK_STAGE = 2u;
+shared uint sw[CHUNK_STAGE * 64 * 8];
+shared float sf[CHUNK_STAGE * 64 * 2];
+shared float sm[CHUNK_STAGE * 64];
+shared uint sa[CHUNK_STAGE * 32 * 8];
+shared float sad[CHUNK_STAGE * 32];
+shared int sab[CHUNK_STAGE * 32];
+shared uint sj[32];
+#define DOWN_ACC_E(e) { \
+    uint row_ = rg * 16u + ACC_ROW(e, lane); \
+    float fx_ = sf[(cc * 64u + row_) * 2u]; \
+    float fy_ = sf[(cc * 64u + row_) * 2u + 1u]; \
+    float mm_ = sm[cc * 64u + row_]; \
+    acc_##e += dx_ * (fx_ * lo##e + fy_ * hi##e - mm_ * bsum_); }
+#define LOAD_HALF(dst, half) { \
+    MAT(int8_t, gl_MatrixUseA) a_; \
+    MAT(int8_t, gl_MatrixUseB) b_; \
+    coopMatLoad(a_, sw, (cc * 64u + rg * 16u) * 8u + (half) * 4u, 8, gl_CooperativeMatrixLayoutRowMajor); \
+    coopMatLoad(b_, sa, (cc * 32u + tg * 16u) * 8u + (half) * 4u, 8, gl_CooperativeMatrixLayoutColumnMajor); \
+    MAT(int, gl_MatrixUseAccumulator) r_ = coopMatMulAdd(a_, b_, MAT(int, gl_MatrixUseAccumulator)(0)); \
+    dst##0 = float(r_[0]); dst##1 = float(r_[1]); dst##2 = float(r_[2]); dst##3 = float(r_[3]); \
+    dst##4 = float(r_[4]); dst##5 = float(r_[5]); dst##6 = float(r_[6]); dst##7 = float(r_[7]); }
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    uint sub = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint row_tiles = p.rows / 64u;
+    uint gid = gl_WorkGroupID.x;
+    uint row0 = (gid % row_tiles) * 64u;
+    uint e = gid / row_tiles;
+    uint cnt = w[p.counts + e];
+    if (cnt == 0u) return;
+    uint chunks = p.cols >> 5;
+    uint rg = sub >> 1u;
+    uint tg = sub & 1u;
+    uint w_base = p.weight * 4u + e * p.expert_stride_bytes + row0 * p.row_bytes;
+    for (uint at = 0u; at < cnt; at += 32u) {
+        if (tid < 32u) {
+            uint idx = min(at + tid, cnt - 1u);
+            sj[tid] = w[p.order + e * p.stride + idx];
+        }
+        barrier();
+        float acc_0 = 0.0, acc_1 = 0.0, acc_2 = 0.0, acc_3 = 0.0;
+        float acc_4 = 0.0, acc_5 = 0.0, acc_6 = 0.0, acc_7 = 0.0;
+        for (uint c0 = 0u; c0 < chunks; c0 += CHUNK_STAGE) {
+            uint nst = min(CHUNK_STAGE, chunks - c0);
+            {
+                uint row = (tid >> 1u) & 63u;
+                uint cc = tid & 1u;
+                if (cc < nst) {
+                    Chunk ch;
+                    load_chunk(p.qtype, w_base + row * p.row_bytes, c0 + cc, ch);
+                    uint dst = (cc * 64u + row) * 8u;
+                    sw[dst + 0u] = ch.c0; sw[dst + 1u] = ch.c1; sw[dst + 2u] = ch.c2; sw[dst + 3u] = ch.c3;
+                    sw[dst + 4u] = ch.c4; sw[dst + 5u] = ch.c5; sw[dst + 6u] = ch.c6; sw[dst + 7u] = ch.c7;
+                    sf[(cc * 64u + row) * 2u] = ch.f.x;
+                    sf[(cc * 64u + row) * 2u + 1u] = ch.f.y;
+                    sm[cc * 64u + row] = ch.m;
+                }
+            }
+            if (tid < nst * 32u) {
+                uint cc = tid >> 5u;
+                uint tk = tid & 31u;
+                uint job = sj[tk];
+                uint q = p.qx + (job * chunks + c0 + cc) * 10u;
+                uint base = (cc * 32u + tk) * 8u;
+                for (uint j = 0u; j < 8u; ++j) sa[base + j] = w[q + 1u + j];
+                sad[cc * 32u + tk] = f32_at(q);
+                sab[cc * 32u + tk] = int(w[q + 9u]);
+            }
+            barrier();
+            for (uint cc = 0u; cc < nst; ++cc) {
+                float lo0, lo1, lo2, lo3, lo4, lo5, lo6, lo7;
+                float hi0, hi1, hi2, hi3, hi4, hi5, hi6, hi7;
+                LOAD_HALF(lo, 0u)
+                LOAD_HALF(hi, 1u)
+                uint tcol = tg * 16u + (lane & 15u);
+                float dx_ = sad[cc * 32u + tcol];
+                int bsum_ = sab[cc * 32u + tcol];
+                DOWN_ACC_E(0) DOWN_ACC_E(1) DOWN_ACC_E(2) DOWN_ACC_E(3)
+                DOWN_ACC_E(4) DOWN_ACC_E(5) DOWN_ACC_E(6) DOWN_ACC_E(7)
+            }
+            barrier();
+        }
+        uint tcol = tg * 16u + (lane & 15u);
+        uint job_at = at + tcol;
+#define WRITE_E(e) { \
+        uint row_ = row0 + rg * 16u + ACC_ROW(e, lane); \
+        if (job_at < cnt) w[p.outv + sj[tcol] * p.rows + row_] = floatBitsToUint(acc_##e); }
+        WRITE_E(0) WRITE_E(1) WRITE_E(2) WRITE_E(3)
+        WRITE_E(4) WRITE_E(5) WRITE_E(6) WRITE_E(7)
+        barrier();
+    }
+}

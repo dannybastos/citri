@@ -13,14 +13,16 @@ class Citri::Engine::Inkling2::RX7900XTX
     SHADERS = %w[
       rmsnorm f32matvec quant_matvec conv mix control_apply router_topk situ
       softcap fill_zero quantize_x quant_matvec_tiled f32matvec_tiled
-      attn_prep attn_split attn_combine f32matmul moe_plan moe_gate_up_situ moe_down quant_matvec_list quant_matvec_wmma
+      attn_prep attn_split attn_combine f32matmul moe_plan moe_gate_up_situ moe_down
+      moe_gate_up_situ_wmma moe_down_wmma
+      quant_matvec_list quant_matvec_wmma
       rmsnorm_q rmsnorm2 control_gf
     ].freeze
     # Kernels that index cooperative-matrix accumulator fragments by hand and
     # therefore need the device's fragment layout: they are registered with
     # Compute.add_matrix_kernel (wave32) and have a -DRDNA4_ACC build under
     # build/inkling2/rdna4 for gfx12 (matrix_layout 2); gfx11 uses build/inkling2.
-    MATRIX_SHADERS = %w[quant_matvec_wmma].freeze
+    MATRIX_SHADERS = %w[quant_matvec_wmma moe_gate_up_situ_wmma moe_down_wmma].freeze
     QTYPE_IDS = {
       'Q8_0' => 8, 'IQ4_NL' => 20, 'Q2_0' => 42, 'Q4_K' => 12, 'Q5_K' => 13, 'Q6_K' => 14,
       'IQ4_XS' => 23, 'IQ2_XXS' => 16, 'IQ2_XS' => 17, 'IQ2_S' => 22, 'IQ3_XXS' => 18,
@@ -683,18 +685,24 @@ class Citri::Engine::Inkling2::RX7900XTX
         lb = bits(@model.arch('activation.situ_linear_beta'))
         qx_norm = fast_quant?(gate_up_info) ? quantize_input(s, ffn_norm, EMBED) : 0
         decode = rows == 1 && qx_norm.positive? && fast_quant?(down_info)
+        # Batched rows with the integer path use the cooperative-matrix tiles
+        # (64 rows x 32 jobs per workgroup, one workgroup per (row tile,
+        # expert)); decode keeps the per-(row, job) chunk kernels.
+        wmma = !decode && @matrix_cores && qx_norm.positive? && fast_quant?(down_info)
         s.emit('moe_plan', [ids, scratch[:counts], scratch[:order], jobs, rows], N_EXPERT) unless decode
         order = decode ? ids : scratch[:order]
-        s.emit('moe_gate_up_situ', [gate_up_info[:offset], ffn_norm, scratch[:act], N_FF, gate_up_info[:cols],
-                                    QTYPE_IDS.fetch(gate_up_info[:type]), gate_up_info[:row_bytes],
-                                    gate_up_info[:expert_stride_bytes], order, scratch[:counts],
-                                    @tables_offset, beta, lb, rows, N_USED, qx_norm],
-               decode ? N_FF * N_USED : N_FF)
+        s.emit(wmma ? 'moe_gate_up_situ_wmma' : 'moe_gate_up_situ',
+               [gate_up_info[:offset], ffn_norm, scratch[:act], N_FF, gate_up_info[:cols],
+                QTYPE_IDS.fetch(gate_up_info[:type]), gate_up_info[:row_bytes],
+                gate_up_info[:expert_stride_bytes], order, scratch[:counts],
+                @tables_offset, beta, lb, rows, N_USED, qx_norm],
+               decode ? N_FF * N_USED : (wmma ? (N_FF / 64) * N_EXPERT : N_FF))
         qx_act = fast_quant?(down_info) ? quantize_rows(s, scratch[:act], N_FF, jobs) : 0
-        s.emit('moe_down', [down_info[:offset], scratch[:act], scratch[:down], EMBED, down_info[:cols],
-                            QTYPE_IDS.fetch(down_info[:type]), down_info[:row_bytes], down_info[:expert_stride_bytes],
-                            order, scratch[:counts], @tables_offset, rows, qx_act],
-               decode ? (EMBED / 2) * N_USED : EMBED / 2)
+        s.emit(wmma ? 'moe_down_wmma' : 'moe_down',
+               [down_info[:offset], scratch[:act], scratch[:down], EMBED, down_info[:cols],
+                QTYPE_IDS.fetch(down_info[:type]), down_info[:row_bytes], down_info[:expert_stride_bytes],
+                order, scratch[:counts], @tables_offset, rows, qx_act],
+               decode ? (EMBED / 2) * N_USED : (wmma ? (EMBED / 64) * N_EXPERT : EMBED / 2))
       end
 
       # Emits the attention input projections as fused quant_matvec_list
