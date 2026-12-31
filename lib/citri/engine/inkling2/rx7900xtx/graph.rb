@@ -13,9 +13,14 @@ class Citri::Engine::Inkling2::RX7900XTX
     SHADERS = %w[
       rmsnorm f32matvec quant_matvec conv mix control_apply router_topk situ
       softcap fill_zero quantize_x quant_matvec_tiled f32matvec_tiled
-      attn_prep attn_split attn_combine f32matmul moe_plan moe_gate_up_situ moe_down quant_matvec_list
+      attn_prep attn_split attn_combine f32matmul moe_plan moe_gate_up_situ moe_down quant_matvec_list quant_matvec_wmma
       rmsnorm_q rmsnorm2 control_gf
     ].freeze
+    # Kernels that index cooperative-matrix accumulator fragments by hand and
+    # therefore need the device's fragment layout: they are registered with
+    # Compute.add_matrix_kernel (wave32) and have a -DRDNA4_ACC build under
+    # build/inkling2/rdna4 for gfx12 (matrix_layout 2); gfx11 uses build/inkling2.
+    MATRIX_SHADERS = %w[quant_matvec_wmma].freeze
     QTYPE_IDS = {
       'Q8_0' => 8, 'IQ4_NL' => 20, 'Q2_0' => 42, 'Q4_K' => 12, 'Q5_K' => 13, 'Q6_K' => 14,
       'IQ4_XS' => 23, 'IQ2_XXS' => 16, 'IQ2_XS' => 17, 'IQ2_S' => 22, 'IQ3_XXS' => 18,
@@ -188,6 +193,10 @@ class Citri::Engine::Inkling2::RX7900XTX
       def prepare!(gpu_index: nil, parent: nil)
         @gpu_index = gpu_index
         @parent = parent
+        # Cooperative-matrix layout (0 none, 1 gfx11, 2 gfx12): the batched
+        # schedules pick the WMMA kernels and the shader path for this device.
+        @matrix_layout = Compute.probe_matrix_layout(gpu_index)
+        @matrix_cores = @matrix_layout != 0
         @modes.times do |pass|
           ([1] + (@head ? [] : @widths)).each do |rows|
             s = build_schedule(pass, rows)
@@ -549,7 +558,12 @@ class Citri::Engine::Inkling2::RX7900XTX
           # is only kept for the scalar fallback: with the integer chunk path
           # the tiled kernel is 4x faster on the head (0.9 vs 17 ms/token).
           if rows <= 4096 || qx != 0
-            s.emit('quant_matvec_tiled', params, rows)
+            if batch > 1 && qx != 0 && @matrix_cores
+              # Cooperative-matrix tiles of 64 rows x 32 tokens (flattened grid).
+              s.emit('quant_matvec_wmma', params, ((rows + 63) / 64) * ((batch + 31) / 32))
+            else
+              s.emit('quant_matvec_tiled', params, rows)
+            end
           else
             raise ArgumentError, "batch #{batch} with #{rows} quantized rows needs the tiled kernel" if batch > 1
             s.emit('quant_matvec', params.first(15), (rows + 63) / 64)
@@ -880,8 +894,13 @@ class Citri::Engine::Inkling2::RX7900XTX
         s.marks['result_output'] = [@output_offset, @output_words]
       end
 
+      def shader_path(name)
+        sub = @matrix_layout == 2 && MATRIX_SHADERS.include?(name) ? 'rdna4/' : ''
+        File.join(ROOT, "build/inkling2/#{sub}#{name}.spv")
+      end
+
       def create_context
-        binaries = SHADERS.map { |name| File.binread(File.join(ROOT, "build/inkling2/#{name}.spv")) }
+        binaries = SHADERS.map { |name| File.binread(shader_path(name)) }
         # Timers for per-dispatch GPU timestamps (CITRI_PROFILE=1 for decode,
         # CITRI_PROFILE_PROMPT=1 for every schedule; see §8 of INKLING2.md).
         profiling = ENV['CITRI_PROFILE_PROMPT'].to_s.empty? && ENV['CITRI_PROFILE'].to_s.empty? ? 0 : 1
@@ -889,7 +908,11 @@ class Citri::Engine::Inkling2::RX7900XTX
         @kernels = {SHADERS[0] => 0}
         SHADERS.drop(1).each_with_index do |name, i|
           code = binaries[i + 1]
-          Compute.check(Compute.add_kernel(@ctx, code, code.bytesize))
+          if MATRIX_SHADERS.include?(name)
+            Compute.check(Compute.add_matrix_kernel(@ctx, code, code.bytesize, 0))
+          else
+            Compute.check(Compute.add_kernel(@ctx, code, code.bytesize))
+          end
           @kernels[name] = i + 1
         end
       end
@@ -967,6 +990,10 @@ class Citri::Engine::Inkling2::RX7900XTX
       @capacity = capacity
       @batch = batch
       @decode_links = ENV['CITRON_NO_LINKS'].to_s.empty?
+      # Cooperative-matrix layout of the device (0 none, 1 gfx11, 2 gfx12):
+      # decided before the schedules are built, since they choose the kernels.
+      @matrix_layout = Compute.probe_matrix_layout(gpu_index)
+      @matrix_cores = @matrix_layout != 0
       @embedding = Embedding.new(model)
       @pre_a = Group.new(model, layers: [0, 1, 2, 3, 4], initial_blocks: [], pass_slots: [[0, 1, 2, 3, 4]],
                          capacity: capacity, max_rows: batch)

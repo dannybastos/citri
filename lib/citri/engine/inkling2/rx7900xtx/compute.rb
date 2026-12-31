@@ -36,6 +36,28 @@ class Citri::Engine::Inkling2::RX7900XTX
       nil
     end
 
+    # Cooperative matrix fragment layout: 0 = none (chunk kernels), 1 =
+    # RDNA3/gfx11, 2 = RDNA4/gfx12 (diagnostics/wmma-layout-probe, see
+    # rdna4-port-analysis.md §2b). CITRON_FORCE_SCALAR=1 opts out of WMMA on
+    # any GPU (rollback and A/B).
+    NATIVE_MATRIX_LAYOUT = method(:native_matrix_layout)
+    NATIVE_PROBE_MATRIX_LAYOUT = method(:native_probe_matrix_layout)
+
+    def self.matrix_layout(ctx)
+      return 0 if ENV['CITRON_FORCE_SCALAR'] == '1'
+      NATIVE_MATRIX_LAYOUT.call(ctx)
+    end
+
+    def self.probe_matrix_layout(gpu_index = nil)
+      return 0 if ENV['CITRON_FORCE_SCALAR'] == '1'
+      @matrix_layouts ||= {}
+      @matrix_layouts[gpu_index] ||= begin
+        NATIVE_PROBE_MATRIX_LAYOUT.call(gpu_index)
+      rescue ArgumentError, RuntimeError
+        0
+      end
+    end
+
     # Records the two schedules that copy the group's state ranges to the host
     # staging buffer (STATE_OUT) and back (STATE_IN), as the prompt cache's
     # snapshots do.
