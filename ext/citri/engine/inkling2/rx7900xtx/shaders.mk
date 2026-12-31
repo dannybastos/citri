@@ -6,7 +6,7 @@ LLAMA_SRC = deps/llama.cpp
 
 INKLING2_SHADERS = rmsnorm f32matvec quant_matvec conv mix control_apply router_topk situ \
     softcap fill_zero quantize_x quant_matvec_tiled f32matvec_tiled \
-    attn_prep attn_split attn_combine f32matmul moe_plan moe_gate_up_situ moe_down moe_combine quant_matvec_list \
+    attn_prep attn_split attn_combine f32matmul moe_plan moe_gate_up_situ moe_down quant_matvec_list \
     rmsnorm_q rmsnorm2 control_gf
 
 all: $(addprefix build/inkling2/,$(addsuffix .spv,$(INKLING2_SHADERS)))

@@ -4,21 +4,38 @@
 // channels], the dynamic taps (global layers) [rows * n_heads * 4]. With addv
 // the output is the residual sum of the caller's buffer and the conv value
 // (the old separate `add_scaled` dispatch for the attention and FFN residuals).
+// Two more fusions, both bit-identical to the separate kernels:
+// - a second conv (the attention k/v pair) over the same channel count at
+//   ch_offset + channels, with its own cur/weight/dyn/out: one dispatch instead
+//   of two (gid < channels is the first conv, gid >= channels the second);
+// - combw != 0 makes `cur` the MoE job buffer [rows * 8][channels] and
+//   weight-sums the 8 expert outputs of each row through combw [rows * 8]
+//   before the conv (the old moe_combine dispatch).
 layout(local_size_x=64) in;
 layout(binding=0,std430) buffer Arena { uint w[]; };
 layout(push_constant) uniform P {
-    uint cur, outv, weight, state, ch_offset, channels, dyn, n_heads, inv_bits, state_stride, rows, addv;
+    uint cur, outv, weight, state, ch_offset, channels, dyn, n_heads, inv_bits, rows, addv;
+    uint cur_b, weight_b, dyn_b, outv_b, combw;
 } p;
 #include "common.glsl"
+// STATE_STRIDE: distance between the three history slices (3 * 6656 channels
+// in the short-conv state of one slot, see Graph::STATE_STRIDE).
+const uint STATE_STRIDE = 6656u;
 void main() {
-    uint ch = gl_GlobalInvocationID.x;
+    uint gid = gl_GlobalInvocationID.x;
+    bool second = gid >= p.channels;
+    uint ch = second ? gid - p.channels : gid;
     if (ch >= p.channels) return;
-    uint gc = p.ch_offset + ch;
+    uint curp = second ? p.cur_b : p.cur;
+    uint wgt = second ? p.weight_b : p.weight;
+    uint dynp = second ? p.dyn_b : p.dyn;
+    uint outp = second ? p.outv_b : p.outv;
+    uint gc = p.ch_offset + (second ? p.channels : 0u) + ch;
     uint base = p.state + gc;
     float past0 = f32_at(base + 0u);
-    float past1 = f32_at(base + p.state_stride);
-    float past2 = f32_at(base + 2u * p.state_stride);
-    uint wb = p.weight + ch * 4u;
+    float past1 = f32_at(base + STATE_STRIDE);
+    float past2 = f32_at(base + 2u * STATE_STRIDE);
+    uint wb = wgt + ch * 4u;
     float w0 = f32_at(wb + 0u);
     float w1 = f32_at(wb + 1u);
     float w2 = f32_at(wb + 2u);
@@ -26,12 +43,22 @@ void main() {
     float inv = uintBitsToFloat(p.inv_bits);
     uint dyn_stride = p.n_heads * 4u;
     for (uint r = 0u; r < p.rows; ++r) {
-        float cur = f32_at(p.cur + r * p.channels + ch);
+        float cur;
+        if (p.combw != 0u) {
+            float sum = 0.0;
+            for (uint k = 0u; k < 8u; ++k) {
+                uint job = r * 8u + k;
+                sum += f32_at(p.combw + job) * f32_at(curp + job * p.channels + ch);
+            }
+            cur = sum;
+        } else {
+            cur = f32_at(curp + r * p.channels + ch);
+        }
         float conv = w0 * past0 + w1 * past1 + w2 * past2 + w3 * cur;
-        if (p.dyn != 0u) {
+        if (dynp != 0u) {
             uint group = p.channels / p.n_heads;
             uint head = ch / group;
-            uint tb = p.dyn + r * dyn_stride + head * 4u;
+            uint tb = dynp + r * dyn_stride + head * 4u;
             // lag 0 selects the current input, lag l the input l tokens before it
             conv += f32_at(tb + 0u) * cur;
             conv += f32_at(tb + 1u) * past2;
@@ -40,12 +67,12 @@ void main() {
         }
         float val = (cur + conv) * inv;
         if (p.addv != 0u) val = f32_at(p.addv + r * p.channels + ch) + val;
-        w[p.outv + r * p.channels + ch] = floatBitsToUint(val);
+        w[outp + r * p.channels + ch] = floatBitsToUint(val);
         past0 = past1;
         past1 = past2;
         past2 = cur;
     }
     w[base + 0u] = floatBitsToUint(past0);
-    w[base + p.state_stride] = floatBitsToUint(past1);
-    w[base + 2u * p.state_stride] = floatBitsToUint(past2);
+    w[base + STATE_STRIDE] = floatBitsToUint(past1);
+    w[base + 2u * STATE_STRIDE] = floatBitsToUint(past2);
 }

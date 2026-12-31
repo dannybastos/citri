@@ -13,7 +13,7 @@ class Citri::Engine::Inkling2::RX7900XTX
     SHADERS = %w[
       rmsnorm f32matvec quant_matvec conv mix control_apply router_topk situ
       softcap fill_zero quantize_x quant_matvec_tiled f32matvec_tiled
-      attn_prep attn_split attn_combine f32matmul moe_plan moe_gate_up_situ moe_down moe_combine quant_matvec_list
+      attn_prep attn_split attn_combine f32matmul moe_plan moe_gate_up_situ moe_down quant_matvec_list
       rmsnorm_q rmsnorm2 control_gf
     ].freeze
     QTYPE_IDS = {
@@ -612,14 +612,36 @@ class Citri::Engine::Inkling2::RX7900XTX
         out
       end
 
-      # The residual add (`add`: offset of the buffer to sum into the conv
-      # result, 0 = none) is fused into the conv kernel, which removes the
-      # separate `add_scaled` dispatch of the attention and FFN residuals.
-      def conv(s, cur, info, slot, ch_offset:, channels:, dyn: 0, n_heads: 0, inv: INV5, out: nil, add: 0)
+      # Causal short-conv of one buffer. The kernel fuses three things that used
+      # to be separate dispatches (all bit-identical):
+      # - add: offset of the residual buffer summed into the conv result (the
+      #   attention and FFN residuals, was add_scaled);
+      # - combine: [weights, jobs, n_used] of the MoE output to weight-sum into
+      #   `cur` before the conv (was moe_combine);
+      # - pair: [info_b, cur_b, dyn_b, out_b] of a second conv over the same
+      #   state slot at ch_offset + channels (the attention k/v pair, one
+      #   dispatch for both).
+      def conv(s, cur, info, slot, ch_offset:, channels:, dyn: 0, n_heads: 0, inv: INV5, out: nil, add: 0,
+               combine: nil, pair: nil)
         rows = s.rows
         out ||= s.alloc(rows * channels)
+        cur_b = out_b = weight_b = dyn_b = 0
+        groups = (channels + 63) / 64
+        if pair
+          raise ArgumentError, 'conv pair cannot combine' if combine
+          info_b, cur_b, dyn_b, out_b = pair
+          weight_b = info_b[:offset]
+          groups = (channels * 2 + 63) / 64
+        end
+        combw = 0
+        if combine
+          weights, jobs, n_used = combine
+          raise ArgumentError, "combine expects n_used #{N_USED}, got #{n_used}" unless n_used == N_USED
+          cur = jobs
+          combw = weights
+        end
         s.emit('conv', [cur, out, info[:offset], @conv_base.fetch(slot), ch_offset, channels, dyn, n_heads,
-                        bits(inv), STATE_STRIDE, rows, add], (channels + 63) / 64)
+                        bits(inv), rows, add, cur_b, weight_b, dyn_b, out_b, combw], groups)
         out
       end
 
@@ -639,7 +661,7 @@ class Citri::Engine::Inkling2::RX7900XTX
       # the 8 expert ids directly, so the kernels run one workgroup per
       # (output row, job slot) with the ids array in place of the job order
       # (no moe_plan, one dispatch for gate/up and one for down).
-      def moe_batch(s, ffn_norm, ids, weights, moe, phys, rows, scratch)
+      def moe_batch(s, ffn_norm, ids, phys, rows, scratch)
         gate_up_info = layer_tensor(phys, 'ffn_gate_up_exps.weight')
         down_info = layer_tensor(phys, 'ffn_down_exps.weight')
         jobs = rows * N_USED
@@ -659,7 +681,6 @@ class Citri::Engine::Inkling2::RX7900XTX
                             QTYPE_IDS.fetch(down_info[:type]), down_info[:row_bytes], down_info[:expert_stride_bytes],
                             order, scratch[:counts], @tables_offset, rows, qx_act],
                decode ? (EMBED / 2) * N_USED : EMBED / 2)
-        s.emit('moe_combine', [scratch[:down], weights, moe, EMBED, N_USED, rows * EMBED], (rows * EMBED + 63) / 64)
       end
 
       # Emits the attention input projections as fused quant_matvec_list
@@ -745,10 +766,11 @@ class Citri::Engine::Inkling2::RX7900XTX
         dyn_k = proj.fetch('dyn_k', 0)
         dyn_v = proj.fetch('dyn_v', 0)
         inv = swa ? INV5 : INV9
-        kconv = conv(s, kraw, layer_tensor(phys, 'attn_k_conv.weight'), slot, ch_offset: 0, channels: N_KV,
-                     dyn: dyn_k, n_heads: swa ? 0 : N_HEAD_KV, inv: inv)
-        vconv = conv(s, vraw, layer_tensor(phys, 'attn_v_conv.weight'), slot, ch_offset: N_KV, channels: N_KV,
-                     dyn: dyn_v, n_heads: swa ? 0 : N_HEAD_KV, inv: inv)
+        kconv = s.alloc(rows * N_KV)
+        vconv = s.alloc(rows * N_KV)
+        conv(s, kraw, layer_tensor(phys, 'attn_k_conv.weight'), slot, ch_offset: 0, channels: N_KV,
+             dyn: dyn_k, n_heads: swa ? 0 : N_HEAD_KV, inv: inv, out: kconv,
+             pair: [layer_tensor(phys, 'attn_v_conv.weight'), vraw, dyn_v, vconv])
 
         tau_off = swa ? 0 : @slot_offset[:tau]
         qk_clip = @model.arch('attention.qk_clip')
@@ -826,17 +848,19 @@ class Citri::Engine::Inkling2::RX7900XTX
         weights = s.alloc(rows * N_USED)
         s.emit('router_topk', [router, bias, ids, weights, N_EXPERT, N_USED,
                                bits(@model.arch('expert_weights_scale')), bits(ZERO_EXPERT_EPS)], rows)
-        moe = s.alloc(rows * EMBED)
         beta = bits(@model.arch('activation.situ_beta'))
         lb = bits(@model.arch('activation.situ_linear_beta'))
         # The grouped MoE kernel serves decode too: one dispatch for the gate/up
         # projection and one for down instead of 16 per-expert dispatches (the
         # decode path used to emit 8x[gate_up, situ, quantize_x, down] = 32
-        # dispatches per layer execution, ~1300 per token).
-        moe_batch(s, ffn_norm, ids, weights, moe, phys, rows, moe_scratch)
-        s.marks["ffn_moe_out-#{slot}"] = [moe, EMBED] if rows == 1
-        ffn_conv = conv(s, moe, layer_tensor(phys, 'ffn_post_conv.weight'), slot, ch_offset: 2 * N_KV + EMBED,
-                        channels: EMBED, inv: INV5, out: out, add: ffn_inp)
+        # dispatches per layer execution, ~1300 per token). The weighted sum of
+        # the 8 expert outputs is fused into the ffn post conv's `cur`
+        # (`combine`), so there is no moe_combine dispatch and no intermediate
+        # [rows * EMBED] buffer to mark as ffn_moe_out.
+        moe_batch(s, ffn_norm, ids, phys, rows, moe_scratch)
+        ffn_conv = conv(s, 0, layer_tensor(phys, 'ffn_post_conv.weight'), slot, ch_offset: 2 * N_KV + EMBED,
+                        channels: EMBED, inv: INV5, out: out, add: ffn_inp,
+                        combine: [weights, moe_scratch[:down], N_USED])
         s.marks["ffn_out-#{slot}"] = [out, EMBED] if rows == 1
         s.marks["l_out-#{slot}"] = [out, EMBED] if rows == 1
         s.release(held) unless @keep_temporaries
