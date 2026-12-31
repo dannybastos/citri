@@ -116,7 +116,10 @@ class Citri::Engine::Inkling2::RX7900XTX
         @capacity = capacity
         @head = head
         @max_rows = head ? 1 : max_rows
-        @alt_output = alt_output && @max_rows > 1
+        @alt_output = alt_output
+        # Decode schedules copy their inputs on the device like the batched
+        # ones (CITRON_NO_LINKS=1 keeps the per-group host path for A/B).
+        @decode_links = ENV['CITRON_NO_LINKS'].to_s.empty?
         @words = 0
         # The IQ grids plus the 1 KiB IQ4_NL byte-pair LUT the integer chunk
         # decoders read at word 8448 (see shaders/inkling2/quant_int.glsl).
@@ -158,15 +161,16 @@ class Citri::Engine::Inkling2::RX7900XTX
       def slot_offset_of(name) = @slot_offset.fetch(name)
 
       # The output slot of a loop pass: groups whose output is read by the
-      # next pass alternate two slots (p even: main, p odd: alt).
+      # next pass (or by the host, as the decode segments) keep one slot per
+      # pass; the rest always write the main slot.
       def output_offset_for(pass)
-        @alt_output && pass.odd? ? @output_alt : @output_offset
+        @alt_output ? @output_slots.fetch(pass) : @output_offset
       end
 
-      # Decode schedules upload every input; batched ones only what is not
-      # linked, and copy nothing back to the host.
+      # Decode schedules upload only what is not linked (unless CITRON_NO_LINKS);
+      # batched ones only what is not linked, and copy nothing back to the host.
       def host_writes?(name, rows)
-        rows == 1 ? @input_names.include?(name) : (@input_names - @links.keys).include?(name)
+        rows == 1 && !@decode_links ? @input_names.include?(name) : (@input_names - @links.keys).include?(name)
       end
 
       # Builds the schedules and the arena, and creates its context. Recording
@@ -235,8 +239,8 @@ class Citri::Engine::Inkling2::RX7900XTX
         write_input(:tau, tau_data)
       end
 
-      def read_output(rows = 1)
-        Compute.read(@ctx, @output_offset, output_words(rows) * 4)
+      def read_output(rows = 1, pass: 0)
+        Compute.read(@ctx, output_offset_for(pass), output_words(rows) * 4)
       end
 
       def read_capture(name)
@@ -414,34 +418,32 @@ class Citri::Engine::Inkling2::RX7900XTX
         end
         @output_words = @head ? @model.vocab_size_unpadded : EMBED
         @output_offset = alloc_words(@output_words * @max_rows)
-        @output_alt = alloc_words(@output_words * @max_rows) if @alt_output
+        @output_slots = [@output_offset]
+        (1...@pass_slots.size).each { @output_slots << alloc_words(@output_words * @max_rows) } if @alt_output
         @input_staging_ranges = @input_names.map { |key| [@slot_offset[key] * 4, @input_sizes[key] * 4] }
-        @output_staging_range = [@output_offset * 4, @output_words * @max_rows * 4]
+        @output_staging_ranges = @output_slots.map { |off| [off * 4, @output_words * @max_rows * 4] }
       end
 
       def build_schedule(pass, rows)
         s = Schedule.new(@temp_base)
         s.rows = rows
-        s.out_offset = rows == 1 ? @output_offset : output_offset_for(pass)
-        if rows == 1
-          s.input_ranges = @input_names.map do |key|
-            width = key == :pos ? 1 : (key == :tau ? rows : rows * EMBED)
-            [@slot_offset[key] * 4, width * 4]
-          end
-          s.output_range = [@output_offset * 4, output_words(rows) * 4]
-        else
-          hosts = @input_names - @links.keys
-          s.input_ranges = hosts.map do |key|
-            width = key == :pos ? 1 : (key == :tau ? rows : rows * EMBED)
-            [@slot_offset[key] * 4, width * 4]
-          end
+        linked = rows > 1 || @decode_links
+        s.out_offset = linked ? output_offset_for(pass) : @output_offset
+        hosts = linked ? @input_names - @links.keys : @input_names
+        s.input_ranges = hosts.map do |key|
+          width = key == :pos ? 1 : (key == :tau ? rows : rows * EMBED)
+          [@slot_offset[key] * 4, width * 4]
+        end
+        if linked
           @links.each do |name, (source, port)|
             next if pass.zero? && %i[bank passout].include?(name)
             words = name == :pos ? 1 : (name == :tau ? rows : rows * EMBED)
             s.links << [@slot_offset.fetch(name) * 4, source, port, words * 4]
           end
-          s.output_range = nil
         end
+        # Only single-token runs copy their output back to the host staging
+        # (logits, loop segments, captures); batched rows stay on the device.
+        s.output_range = rows == 1 ? [s.out_offset * 4, output_words(rows) * 4] : nil
         if @head
           build_head(s)
         else
@@ -883,7 +885,7 @@ class Citri::Engine::Inkling2::RX7900XTX
         # staging buffer, so those ranges stay mapped after compact_staging.
         extra = @state_ranges.map { |off, words| [off * 4, words * 4] }
         extra << [@kv_scratch[0] * 4, @kv_scratch[1] * 4] if @kv_scratch
-        ranges = (@input_staging_ranges + [@output_staging_range] + capture_ranges + extra).uniq.sort_by(&:first)
+        ranges = (@input_staging_ranges + @output_staging_ranges + capture_ranges + extra).uniq.sort_by(&:first)
         Compute.check(Compute.compact_staging(@ctx, ranges.flatten.pack('Q*'), ranges.size))
         @schedules.each do |mode, s|
           if mode == Compute::Mode::RESET
@@ -933,6 +935,7 @@ class Citri::Engine::Inkling2::RX7900XTX
       @model = model
       @capacity = capacity
       @batch = batch
+      @decode_links = ENV['CITRON_NO_LINKS'].to_s.empty?
       @embedding = Embedding.new(model)
       @pre_a = Group.new(model, layers: [0, 1, 2, 3, 4], initial_blocks: [], pass_slots: [[0, 1, 2, 3, 4]],
                          capacity: capacity, max_rows: batch)
@@ -966,7 +969,7 @@ class Citri::Engine::Inkling2::RX7900XTX
                         head: true, inputs: %i[hidden b0 b6 b12 b18])
       @groups = [@pre_a, @pre_b, @core_a1, @core_a2, @core_a3, @core_b1, @core_b2, @core_b3,
                  @suffix1, @suffix2, @suffix3, @head]
-      wire_batch_links if batch > 1
+      wire_links
       @pre_a.prepare!(gpu_index: gpu_index)
       @groups[1..].each { |group| group.prepare!(gpu_index: gpu_index, parent: @pre_a.ctx) }
       @groups.each(&:upload!)
@@ -979,11 +982,12 @@ class Citri::Engine::Inkling2::RX7900XTX
       @global_kv_slots.sort_by! { |_, slot| slot }
     end
 
-    # Batched prefill copies inputs between groups on the device: b0, pos and
-    # tau start at the first group's input slots, the residual blocks and loop
-    # feedback come from the groups that produce them (the previous loop pass
-    # from a group's alternate output slot), and the hidden state chains along.
-    def wire_batch_links
+    # Copies inputs between groups on the device, for the decode and for the
+    # batched prefill: b0, pos and tau start at the first group's input slots,
+    # the residual blocks and loop feedback come from the groups that produce
+    # them (the previous loop pass from a group's alternate output slot), and
+    # the hidden state chains along (the head closes the decode chain).
+    def wire_links
       sources = {
         b0: [@pre_a, [:input, :hidden]],
         b6: [@pre_b, :output],
@@ -1010,6 +1014,15 @@ class Citri::Engine::Inkling2::RX7900XTX
       @suffix2.link(:b18, @core_b3, [:output, 2])
       @suffix3.link(:b12, @core_a3, [:output, 2])
       @suffix3.link(:b18, @core_b3, [:output, 2])
+      # The head runs only on the decode path (pass 0, after the last pass of
+      # the core), so it reads the pass 2 blocks and the suffix's last output.
+      @head.link(:hidden, @suffix3, :output)
+      @head.link(:b0, @pre_a, [:input, :hidden])
+      @head.link(:b6, @pre_b, :output)
+      @head.link(:b12, @core_a3, [:output, 2])
+      @head.link(:b18, @core_b3, [:output, 2])
+      @head.link(:pos, @pre_a, [:input, :pos])
+      @head.link(:tau, @pre_a, [:input, :tau])
     end
 
     def bits(value) = Graph.bits(value)
@@ -1090,8 +1103,37 @@ class Citri::Engine::Inkling2::RX7900XTX
       @groups.each { |group| group.write_pos(pos_data, tau_data) if group.max_rows >= rows }
     end
 
+    # One token through the whole graph: five submissions (prelude, three loop
+    # passes of the core, suffix + head) with every intermediate state copied on
+    # the device by the group links. Only the embedding, the positions and the
+    # logits cross the host boundary. The loop segments are read from the host
+    # staging after the last submission (the loop groups keep one output slot
+    # per pass). CITRON_NO_LINKS=1 keeps the per-group host path for A/B.
     def decode_token(token_id, pos)
       raise ArgumentError, "position #{pos} exceeds KV capacity #{@capacity}" if pos >= @capacity && @capacity.positive?
+      return decode_token_host(token_id, pos) unless @decode_links
+      @pre_a.write_input(:hidden, @embedding.lookup(token_id))
+      write_positions(1, pos)
+      Compute.check(Compute.run_chain([@pre_a, @pre_b].map(&:ctx), 2, Compute::Mode.pass(0, 1)))
+      core = [@core_a1, @core_a2, @core_a3, @core_b1, @core_b2, @core_b3]
+      3.times do |pass|
+        Compute.check(Compute.run_chain(core.map(&:ctx), core.size, Compute::Mode.pass(pass, 1)))
+      end
+      tail = [@suffix1, @suffix2, @suffix3, @head]
+      Compute.check(Compute.run_chain(tail.map(&:ctx), tail.size, Compute::Mode.pass(0, 1)))
+      @last_segments = {
+        prelude: @pre_b.read_output, pass0_a: @core_a3.read_output(1, pass: 0),
+        pass0_b: @core_b3.read_output(1, pass: 0), pass1_a: @core_a3.read_output(1, pass: 1),
+        pass1_b: @core_b3.read_output(1, pass: 1), pass2_a: @core_a3.read_output(1, pass: 2),
+        pass2_b: @core_b3.read_output(1, pass: 2), suffix1: @suffix1.read_output,
+        suffix2: @suffix2.read_output, final_hidden: @suffix3.read_output
+      }
+      @head.read_output
+    end
+
+    # Host-driven decode (CITRON_NO_LINKS=1): one submission per group, inputs
+    # written and outputs read back per group.
+    def decode_token_host(token_id, pos)
       hidden = @embedding.lookup(token_id)
       write_positions(1, pos)
       h4 = run_group(@pre_a, 0, 1, hidden: hidden)
