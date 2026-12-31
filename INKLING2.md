@@ -603,29 +603,37 @@ echo "The capital of France is" | ruby -Ilib bin/citri -e Inkling2 \
   `build/test-quant-batch.rb` continua validando o caminho escalar (16 tipos,
   ~1e-7). `build/bench-kernels.rb` mede kernels isolados in-situ (200
   repetições, wall/N).
-- **Desempenho F3 (R9700, IQ3_S; baseline de F2 entre parênteses)**:
+- **Desempenho F3 (R9700, IQ3_S; baseline de F2 entre parênteses)** — atenção
+  à carga externa na GPU: com outro app usando RADV tudo infla ~1,15–1,25×
+  (anote `uptime` junto com a medição; os números abaixo são de GPU livre,
+  exceto onde indicado):
   - prefill 421 tokens (`build/gen-prefill-bench.rb`, top=1377 nos dois):
     `batch=128` 9,35 s (50 tok/s) → **1,56 s (270 tok/s)**; `batch=16`
     9,8 s → 2,52 s (167 tok/s);
   - decode (`build/gen.rb`, 18 tokens, temp 0): 64,6 ms/token (15,5 tok/s) →
-    **36,1 ms/token (27,7 tok/s)**; com `CITRON_SCALAR=1` (rollback) 53,5
-    ms/token;
+    **20,9–22,3 ms/token (45–48 tok/s)**; com `CITRON_SCALAR=1` (rollback)
+    53,5 ms/token. O ganho final vem de `build/bench-decode-split.rb`:
+    `decode_token` 16,5 ms + `sample_logits` 4,4 ms (era 11,7 ms) + ~1 ms de
+    engine;
   - perfil lote/WIDTH=16: 417,6 → **96,4 ms/run** (moe_gate_up_situ 132 → 27,
     quant_matvec_tiled 120 → 19,5, moe_down 34 → 17,4, f32matvec_tiled 37,6 →
     9,6, rmsnorm 34,7 → 8,7);
-  - perfil lote/WIDTH=128: 506 → 334 ms por passe de 128 linhas
-    (moe_gate_up_situ 110, moe_down 73, quant_matvec_list 56 +
-    quant_matvec_tiled 17 (eram 138 juntos), f32matvec_tiled 25, attn_rows 22,
-    moe_plan 13);
-  - perfil decode: 68,0 → **24,9 ms/run** (rmsnorm 10,5 → 4,1,
-    quant_matvec_list+quant_matvec_tiled 22,8 → 4,5, moe_down 3,0,
-    moe_gate_up_situ 2,6, f32matvec_tiled 2,7, mix 2,5, router_topk 3,1 → 0,4);
+  - perfil lote/WIDTH=128: 506 → **325–331 ms** por passe de 128 linhas
+    (moe_gate_up_situ 110, moe_down 65, quant_matvec_list 62 +
+    quant_matvec_tiled 17 (eram 138 juntos), attn_rows 22, f32matvec_tiled 25,
+    moe_plan 4,8–9,3 — era 15,2 antes do moe_plan paralelo);
+  - perfil decode: 68,0 → **23,1 ms/run** (rmsnorm_q 3,0,
+    quant_matvec_list 2,7, mix 2,5, moe_gate_up_situ 2,3,
+    quant_matvec_tiled 1,7, moe_down 1,6, f32matvec_tiled 1,5, rmsnorm2 1,1,
+    control_gf 1,1, attn_rows 1,0, add_scaled 0,9, conv 0,85);
   - paridade: top-1/top-5 do prefill × decode iguais em 5 prompts
-    (`build/gen-prefill-check5.rb`), logits top-1 iguais ao
-    `reference-logits` e ao caminho escalar (relL2 0,4–3% por flips de MoE);
-    com `CITRON_SCALAR=1` os logits reproduzem o baseline escalar (relL2
-    ≤2e-5).
-  - arena: inalterada (10 315,8 MiB batch 1; 10 999,7 MiB batch 128).
+    (`build/gen-prefill-check5.rb`, **relL2 = 0**, bit-idêntico), logits top-1
+    iguais ao `reference-logits` e ao caminho escalar (relL2 0,4–3% por flips de
+    MoE); com `CITRON_SCALAR=1` os logits reproduzem o baseline escalar (relL2
+    ≤2e-5); `CITRON_NO_LINKS=1` e o caminho com links dão logits bit-idênticos
+    (`build/gen-links-check.rb` + `cmp`);
+  - arena: 10 314,3 MiB batch 1 / 10 945,8 MiB batch 128 (+2 MiB pelos slots
+    de saída por passe dos grupos de loop).
 - Template fixtures: compilar `diagnostics/jinja-render.cpp` (linkando
   `common/jinja/*.cpp`, `common/unicode.cpp`, `common/json.cpp` e stub
   `ggml_abort`) para `build/jinja-render`, depois
@@ -783,6 +791,22 @@ echo "The capital of France is" | ruby -Ilib bin/citri -e Inkling2 \
        quantize_x, down]) — usar os kernels agrupados cortou para 5. Fusions
        (rmsnorm+quantize_x, matvecs que compartilham x) e WMMA continuam em
        aberto (F3).
+20. **Nem todo o decode é GPU** (medido com `build/bench-decode-split.rb`):
+    com 1619 dispatches/token o `decode_token` custava ~24 ms, mas o
+    `build/gen.rb` media 36–38 ms/token. A diferença era
+    `Sampling#sample_logits` em Ruby: `unpack('e*')` dos 200 058 logits mais
+    `each_with_index.max_by(k)`/argmax com bloco chamado uma vez por entrada do
+    vocabulário (11,7 ms/token, 31% do decode). `Array#max`/`index` no
+    ganancioso e `Array#max(k)` + uma varredura `while` no top-k (com
+    fallback via `rescue` para NaN) levaram o sampling a 4,4 ms/token e o
+    `gen.rb` a 21 ms/token. As 19 submissões que os links de dispositivo no
+    decode eliminaram custavam só ~1,5 ms/token: medir antes de otimizar e
+    conferir `uptime`/carga da GPU (outro app usando RADV infla 1,15–1,25×).
+21. **`(1...nil)` é um range sem fim**: usar um ivar ainda não inicializado
+    como limite (`(1...@modes)` antes de `@modes = @pass_slots.size`) fez o
+    `each` iterar para sempre allocando até estourar a memória (>50 GB de RSS
+    numa execução). Inicialize os ivars antes de `allocate_io` e prefira um
+    `Array` explícito.
 
 ## 10. Limitações e próximos passos
 
@@ -998,12 +1022,15 @@ Implementado e validado no R9700 (detalhes em §6 e números em §8).
 Baseline (F2): decode 64,6 ms/token (15,5 tok/s), prefill 421 tokens 9,35 s
 (50 tok/s), lote/WIDTH=16 417,6 ms, ~2200 dispatches/passe de 128 linhas e
 ~2500/token, 12 dos 14 tipos GGUF em caminho escalar F32.
-Estado atual (ver §8): decode 36,1 ms/token (27,7 tok/s), prefill ~270 tok/s,
-lote/WIDTH=16 ~96 ms, lote/WIDTH=128 ~334 ms, 1619 dispatches/token,
+Estado atual (ver §8): decode 21 ms/token (45–48 tok/s; 16,5 ms de GPU +
+4,4 ms de sampling), prefill ~270 tok/s,
+lote/WIDTH=16 ~96 ms, lote/WIDTH=128 ~325–331 ms, 1619 dispatches/token,
 13 tipos em caminho inteiro/dp4a
 (`quant_int.glsl`), projeções de atenção fundidas (`quant_matvec_list`),
-`CITRON_SCALAR=1`/`CITRON_NO_LIST=1` para A/B; logits bit-idênticos ao
-baseline pré-fusão.
+`CITRON_SCALAR=1`/`CITRON_NO_LIST=1`/`CITRON_NO_LINKS=1` para A/B; o lote ×
+decode é bit-idêntico (relL2 = 0) e cada fusão foi validada contra o caminho
+antigo (os logits deixaram de ser bit-idênticos ao baseline pré-F3 por causa
+das mudanças de ordem de soma — lição 19).
 
 - [x] **Perfilar por kernel antes de otimizar**: timestamps por dispatch
       (`Compute.begin_prompt`, `Group#op_names`/`#last_times`,
@@ -1083,8 +1110,38 @@ baseline pré-fusão.
       `attn_scores/attn_softmax/attn_values` foram removidos (28 shaders).
 - [ ] atenção tiled/flash-like para contexto longo (hoje `attn_rows` é O(n_keys)
       por linha×head; `build/profile-ops.rb` com prompt N=2048+ para medir).
-- [ ] reduzir as cópias host↔device por token (`bank`/`passout`/`hidden`) e
-      reusar `wire_batch_links` no decode (preservando `@last_segments`).
+- [x] **`moe_plan` paralelo**: 1 workgroup de 1 wave (32 threads) por expert
+      com `subgroupBallot` para o prefixo dentro de cada bloco de 32 jobs
+      (ordem da lista idêntica à varredura sequencial; `build/test-moe-plan.rb`
+      compara counts/order com o kernel antigo em rows 1/2/4/16/128 e mede 5,8×
+      em isolamento). Passe de 128 linhas: `moe_plan` 15,2 → 4,8 ms
+      (338,95 → 324,85 ms no total).
+- [x] **links de dispositivo no decode** (24 submissões → 5: prelúdio, 3 passes
+      do core, sufixo + head): `wire_links` (era `wire_batch_links`) vale
+      também para rows==1 e liga o head; `Group` guarda um slot de saída por
+      passe nos grupos de loop (`@output_slots`, 3 no `core_a3`/`core_b3`), de
+      modo que os segmentos de cada passe ficam no staging e `@last_segments` é
+      preservado (`read_output(pass:)`). `CITRON_NO_LINKS=1` volta ao caminho
+      por grupo (logits bit-idênticos; `build/gen-links-check.rb`). Ganho:
+      25,8 → 24,3 ms/token (as 19 submissões custavam só ~1,5 ms).
+- [x] **`mix` e `quantize_x` sem arrays em Function storage** (eram os 2
+      últimos dos 28 shaders com `Function__arr`): `mix` passou a ter o laço de
+      elementos por fora com acumuladores nomeados por estado (9 rodadas de
+      cargas independentes em vez de 45 seriais no decode; `coef[i] =
+      (e_i/total)*scale` pré-computado mantém o produto bit-a-bit) e
+      `quantize_x` lê o bloco de 32 floats duas vezes em vez de `vals[32]`.
+      Bench: `mix` rows=1 0,027 → 0,018 ms, `quantize_x` 0,010 → 0,004 ms por
+      dispatch; logits bit-idênticos.
+- [x] **sampling sem trabalho por token do vocabulário** (gargalo de CPU fora
+      dos kernels, 11,7 ms/token = 31% do decode em parede):
+      `Sampling#sample_logits` agora usa `Array#max`/`index` no ganancioso
+      (9,7 → 1,6 ms para 200k logits) e `Array#max(k)` + uma varredura `while`
+      com ordenação determinística no top-k (20,6 → 7,3 ms); fallback
+      com NaN via `rescue` mantém a semântica antiga. Medição:
+      `build/bench-decode-split.rb` (decode_token / sample_logits / Vocab.piece).
+      Decode `build/gen.rb` 37,7 → 21 ms/token.
+- [ ] reduzir as cópias host↔device por token (`bank`/`passout`/`hidden`):
+      feito no decode (os links acima); no lote já era device→device.
 - [x] perfil por op e ganho documentado no §8.
 
 ### F4 — KV Q8_0 + rotação Hadamard (1M no R9700)
