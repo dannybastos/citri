@@ -15,3 +15,24 @@ float half_at(uint byteoff) {
 float f32_at(uint wordoff) {
     return uintBitsToFloat(w[wordoff]);
 }
+
+// Dequantized element `elem` (0..N-1) of a Q8_0 KV head stored with the
+// aligned block layout documented in kv_layout.rb: each 32-element block is
+// 9 words (word 0 = half d + q[0..1], words 1..7 = q[2..29], word 8 = q[30..31]).
+// The scale d is per 32-element block.
+float q8_value(uint base_word, uint elem) {
+    uint block = elem >> 5u;
+    uint within = elem & 31u;
+    uint bw = base_word + block * 9u;
+    float d = unpackHalf2x16(w[bw] & 0xffffu).x;
+    uint qbyte;
+    if (within < 2u) {
+        qbyte = (w[bw] >> (16u + 8u * within)) & 0xffu;
+    } else {
+        uint bpos = 2u + within;
+        qbyte = (w[bw + (bpos >> 2u)] >> (8u * (bpos & 3u))) & 0xffu;
+    }
+    int q = int(qbyte);
+    if (q >= 128) q -= 256;
+    return d * float(q);
+}

@@ -1,4 +1,4 @@
-**Citron has become [Citri](https://github.com/kazuho/citri): a runtime, and engines that each run one model on one kind of hardware, distributed as RubyGems. This repository, Citron's original home, now maintains the engine for Qwen4 on the Radeon RX 7900 XTX (`Qwen4/RX7900XTX`) and the engine for Inkling-2-Mini (`Inkling2`) on the same RDNA3/RDNA4 Radeons (session notes and guide: [INKLING2.md](INKLING2.md)). See [#29](https://github.com/kazuho/citri-qwen4-rx7900xtx/issues/29) for the migration.**
+**Citron has become [Citri](https://github.com/kazuho/citri): a runtime, and engines that each run one model on one kind of hardware, distributed as RubyGems. This repository, Citron's original home, now maintains two engines for the same RDNA3/RDNA4 Radeons: Qwen4-35B-A3B (`Qwen4/RX7900XTX`) and Inkling-2-Mini (`-e Inkling2`, gem `citri-inkling2`, session notes and guide: [INKLING2.md](INKLING2.md)). Both run on the shared `citri` launcher, OpenAI-compatible server (`--listen`, `/slots`), prompt cache and `--slot-save-path`. See [#29](https://github.com/kazuho/citri-qwen4-rx7900xtx/issues/29) for the migration.**
 
 **Engines for other hardware, including macOS, are listed on the [Citri wiki](https://github.com/kazuho/citri/wiki).**
 
@@ -107,12 +107,17 @@ Hardware facts, measurements and the RDNA4 phase log are in [`rdna4-port-analysi
 ### Serving on RDNA4 (Radeon AI PRO R9700)
 
 On the 32 GiB R9700 the operations launcher (`~/iaEngines/ops/citri-ops/serve-qwen4.sh`)
-runs the engine as a single sequence (`parallel = 1`, one slot) with an explicit
+runs the Qwen4 engine as a single sequence (`parallel = 1`, one slot) with an explicit
 **512K-token context** (`CTX=524288`, i.e. 1 × 512K), DFlash2 width 4 and
 `CITRON_PREFILL_BATCH=256`, leaving headroom for the desktop. `CTX=auto` falls back
 to the engine's automatic 262,144-token sizing; `CTX=1048576` also fits with the
-drafter (about 26 GiB), but 512K is the default operational window. The engine has
-no multi-slot support yet: `parallel` is fixed at 1 and `/slots` exposes one slot.
+drafter (about 26 GiB), but 512K is the default operational window. This Qwen4 engine
+keeps `parallel = 1` and one slot; the multi-slot support (`--parallel N`, `slot:` in
+requests, `/slots/:id` save/restore) lives in the Inkling2 engine described below.
+For Inkling2, the same operations folder provides `serve-inkling2.sh` (local IQ3_S
+GGUF, DSpark, `--mmproj` and `--parallel`), `build-inkling2.sh`, `smoke.sh` (text +
+vision; detects Qwen4/Inkling2 and uses `reasoning_effort=none` for Inkling2) and
+`stop.sh` (stops both engines).
 
 ### Vulkan queue selection
 
@@ -133,6 +138,7 @@ on RDNA3/RDNA4 Radeons through Vulkan. It lives in `lib/citri/engine/inkling2/` 
 
 ```sh
 rake compile
+rake shaders
 citri -I lib -e Inkling2 -m ista:iq3s --listen
 # or a local GGUF:
 citri -I lib -e Inkling2 -m Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf --context-size 262144 --listen
@@ -146,48 +152,85 @@ citri -I lib -e Inkling2 -m Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf --context-size 262
   convolutions on Q/K/V, log-scaled positions) and 40 sliding-window layers (window 1024),
   gated attention with sink logits, 128 routed experts (top-8, SITU activation), loop
   controllers, attention-residual block mixing, final logit softcap 30.
-- Native Vulkan decode: the physical layers are split into 12 groups, each with its own
-  arena below the 4 GiB storage-buffer limit; token embedding and `token_embd_norm` run on
-  the CPU in system memory; K/V cache is F16 (8 global slots and 40 SWA ring slots).
+- Native Vulkan decode and prefill: the physical layers are split into 12 groups, each
+  with its own arena below the 4 GiB storage-buffer limit; token embedding and
+  `token_embd_norm` run on the CPU in system memory. The 28 `.comp` shaders cover the
+  integer `dp4a` path for all 13 quantized types used by the presets (`quant_int.glsl`,
+  Q8_0 activation records per 32 columns), grouped MoE, fused attention projections,
+  split attention (`attn_prep`/`attn_split`/`attn_combine`), entropy/sampling kernels and
+  four WMMA/cooperative-matrix kernels (`quant_matvec_wmma`, `quant_matvec_list_wmma`,
+  `moe_gate_up_situ_wmma`, `moe_down_wmma`, with RDNA4 accumulator variants).
+  `CITRON_FORCE_SCALAR=1` falls back to the chunk kernels.
 - Quantizations supported natively: all 14 GGUF types used by the four presets —
   `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `Q2_0`, `IQ4_NL`,
   `IQ4_XS`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0` — plus `F16`/`BF16` projections. The block
-  decoders were validated against ggml (`quantize_chunk` + `dequantize_row_*`) on all
-  formats (relative error ~1e-6).
-- Context sizing: `MemoryBudget` estimates GPU weights (embedding stays in RAM), F16 K/V
-  (32 KiB per token across the 8 global slots), fixed SWA cache, conv state, a 1 GiB
-  reserve and the 4 GiB per-group arena cap. The default context is 262,144 tokens when
-  the card fits it (the DASLab IQ3_S build allows about 306k on a 32 GiB R9700 before
-  VRAM/arena limits); an explicit `--context-size` larger than what fits fails early.
+  decoders were validated against ggml (`quantize_chunk` + `dequantize_row_*`).
+- KV cache: F16 is the default (4 KiB per slot/position, 32 KiB per token across the 8
+  global slots). `--kv-type q8_0` stores ggml-like Q8_0 blocks (36 B aligned, 2304 B per
+  slot/position, 18 KiB/token) and enables normalized Hadamard H_128/√128 on Q/K of the
+  global layers (disable with `CITRI_NO_HADAMARD=1`); validated against llama.cpp
+  `reference-logits` (`cp.type_k/v=Q8_0`, top-1 5/5). On the IQ4_NL/R9700 the 4 GiB
+  per-group arena limits `max_capacity` to 510,994 tokens with Q8_0 (289,167 with F16);
+  reaching 1M still needs smaller group arenas.
+- Context sizing: `MemoryBudget` estimates GPU weights (embedding stays in RAM), global
+  K/V (32 KiB/token F16 or 18,432 B/token Q8_0), fixed SWA cache, conv state, a 1 GiB
+  reserve, the 4 GiB per-group arena cap and, with multi-slot, all resident slots'
+  state/KV and the optional DSpark draft cost. The default context is 262,144 tokens
+  for F16 (up to 1,048,576 for Q8_0 when it fits); an explicit `--context-size` larger
+  than what fits fails early.
 - Chat template and reasoning: renders the GGUF's embedded Inkling template (thinking
   effort `none|minimal|low|medium|high|xhigh|max` or a number in `[0.0, 0.99]`, default
   `high`, tool declarations, tool calls as `<|content_invoke_tool_json|>` blocks, image
   markers), with tests against fixtures generated by llama.cpp's minja engine.
 - Sampling defaults come from the GGUF `general.sampling.*` metadata (temperature 1.0,
   top_p 1.0, top_k 50, min_p 0.0), overridable with the usual engine flags.
+- DSpark speculative decoding: `--draft FILE` or `--draft ista:dspark` loads the
+  `dflash` drafter (`dspark-Inkling-2-Mini-Q8_0.gguf`) and verifies proposals 2/4/8 in a
+  target batch (`--draft-width`, `--draft-p-min`, `--disable-draft` default off), with
+  anchor-first/Markov draft, target tap capture and greedy parity bit a bit; `--draft`
+  is not yet supported together with `--parallel > 1`.
+- Vision (`--mmproj FILE` or `ista:mmproj`): the `inkling2v` mtmd projector
+  (`mmproj-Inkling-2-Mini-BF16.gguf`, ~612 MiB, mmap/CPU encoding) accepts `image_url`
+  data URLs in chat messages; image tokens become negative SHA-256 IDs injected as raw
+  embedding rows, `properties.modalities.vision` is `true` and requests without images
+  keep the previous behavior.
+- Multi-slot and concurrency: `--parallel N` (1 to 4, default 1) allocates `N` resident
+  conversation slots (isolated SWA/conv state, global K/V, checkpoints and `Target`
+  history per slot; schedule mode subtype encodes the slot). Requests accept `slot:` in
+  chat/completions, `POST /slots/:id?action=save|restore` saves/restores each slot, and
+  `/slots` lists all slots with processing state; invalid or busy slots return a 400
+  error. `images.with` keeps per-request pending bytes and per-image users, so images
+  are safe with concurrent requests. The GPU stays serialized by the core `GPULock` and
+  the OpenAI semaphore limits `parallel`.
+- Prompt/session cache: prompts that share a prefix reuse the global K/V and the
+  conv/sliding-window state of their checkpoints; `--cache-sessions`, `--cache-storage
+  ram|file`, `--cache-size` bound host/disk use. `POST /slots/0?action=save|restore`
+  writes/reads a session file (one checkpoint holds the 40 SWA rings and short-conv
+  history, 163.7 MiB for F16, plus the global K/V).
 
 Validated against llama.cpp `reference-logits`: top-1 token matches on the tested
 sequences for both the local `ggml-org/Inkling-2-Mini-GGUF` IQ4_NL file and the DASLab
 IQ3_S build (top-20 overlap 19–20; relative L2 differences are consistent with llama.cpp's
-Q8 activation quantization in its matvec).
+Q8 activation quantization in its matvec). F3 performance on the Radeon AI PRO R9700 with
+the IQ3_S build (GPU free): prefill of 421 tokens in 0.92–0.96 s (~437–458 tok/s, batch
+128; ~10× the F2 baseline), decode ~19.9 ms/token (~50 tok/s; 15–17 ms/token at
+2k–8k context with split attention), and the first DSpark validation measured +25–27% on
+a 32-token chat prompt at width 2/4 (gains depend on acceptance; width 8/raw can be
+slower). The scalar fallback `CITRON_SCALAR=1` reproduces the old chunk path; WMMA is
+selected at runtime by `Compute.probe_matrix_layout` (RDNA3=1, RDNA4=2) and disabled by
+`CITRON_FORCE_SCALAR=1`.
 
-Session state is served by the core prompt cache: prompts that share a prefix reuse the
-global K/V and the conv/sliding-window state of their checkpoints, and
-`POST /slots/0?action=save|restore` writes and reads a session file. A checkpoint holds
-the 40 sliding-window K/V rings and the short-conv history (163.7 MiB), so `--cache-size`
-bounds how many are kept (default 4096 MiB).
+Building and packaging: `rake compile` builds the native extensions and shaders,
+`rake test` runs the Minitest suite, and `rake gem` pins the submodule commits
+(`submodules.pin`) and builds `citri-inkling2` (plus the core/Qwen4 gems). The
+`citri-inkling2` gem includes `lib/citri/engine/inkling2/**`, the engine
+`ext/citri/engine/inkling2/**`, shared `ext/citri/common/**`, `src/**` and
+`shaders/inkling2/**`; its `extconf.rb` fetches the pinned llama.cpp commit at install
+time. Publish with `gem push` only when explicitly authorized.
 
-Prefill runs in power-of-two batches of up to 128 tokens (the `CITRON_PREFILL_BATCH`
-environment cap), with multi-row matvec, attention and grouped-MoE kernels, device-side
-links between the layer groups and one submission per chain: about 50 tok/s on the R9700
-against 23 tok/s for the token-at-a-time path on the IQ3_S build. Because the scalar
-dequantization is currently repeated per row of a tile for the quant types other than
-Q8_0/IQ4_NL, the remaining speedup depends on the optimized-kernel phase.
-
-Current limitations: decode and prefill kernels are still scalar (no cooperative-matrix
-kernels yet); DSpark speculative decoding, vision (`--mmproj`) and quantized KV for
-1M-token contexts on the R9700 are planned for the next phase. The phases and their
-checklists are tracked in [INKLING2.md](INKLING2.md).
+See [INKLING2.md](INKLING2.md) (context; some sections predate F3 and the attention
+kernel renames `attn_prep`/`attn_split`/`attn_combine`) and the live documentation in
+`documentacao/` for the full rules, flows and risks.
 
 ## Frequently Asked Questions
 

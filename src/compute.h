@@ -35,9 +35,10 @@ enum {
     CITRI_KINDS,
     CITRI_NONE = 0xff    /* no schedule (an optional restore) */
 };
-/* Inkling2 records a schedule per loop pass and batch width: subtype =
- * pass * 16 + log2(rows), with 63 as its state reset. */
-#define CITRI_SUBTYPES 64
+/* Inkling2 records a schedule per loop pass and batch width per resident
+ * conversation slot: subtype = slot * 64 + pass * 16 + log2(rows), with 63 as
+ * the state reset of the slot. */
+#define CITRI_SUBTYPES 256
 #define CITRI_MODE(kind, subtype) (((CitriMode)(kind) << 24) | (CitriMode)(subtype))
 #define CITRI_MODE_KIND(mode) ((mode) >> 24)
 #define CITRI_MODE_SUBTYPE(mode) ((mode) & 0xffffff)

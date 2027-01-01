@@ -2,7 +2,10 @@
 // Merges the key splits of attn_split (log-sum-exp combine of the partials),
 // applies the sigmoid gate of the attention output and, when qx != 0, writes
 // its Q8_0 records (10 words per 32 columns: the old sigmoid_mul_q arithmetic,
-// block for block). One workgroup per (token row, query head), 64 threads.
+// block for block). These Q8_0 records are the activation quantization of the
+// gated output for the following attn_output matvec and are independent of
+// the KV cache type chosen by --kv-type. One workgroup per (token row, query
+// head), 64 threads.
 // With n_split == 1 the combine is the identity on (m, l, acc) and the gated
 // output is bit-identical to the single-workgroup attention kernel.
 layout(local_size_x=64) in;

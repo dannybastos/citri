@@ -1,0 +1,114 @@
+#version 460
+// DSpark draft attention (DFlash/DSpark non-causal SWA block). One 64-thread
+// workgroup per (row, query head):
+//   - keys = injected context positions ctx_lo..ctx_lo+n_ctx-1 from the F32
+//     context ring (shared mask of the first block query: window is
+//     p1 - p0 < sliding_window, already reduced to [ctx_lo, ctx_hi] in the
+//     runtime ctx words) followed by all block positions (non-causal,
+//     block_uniform).
+//   - GQA head mapping kvh = h / (n_heads / n_kv_heads).
+//   - online softmax in blocks of 64 keys; head_dim <= 128.
+layout(local_size_x=64) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform P {
+    uint q, kb, vb, kcache, vcache, outv;
+    uint pos_ptr, ctx_ptr, width, ring_mask, n_heads, n_kv_heads, head_dim, kv_words;
+} p;
+#include "common.glsl"
+shared float sh_q[128];
+shared float sh_acc[128];
+shared float sh_sc[64];
+shared float sh_prob[64];
+shared float sh_red[64];
+void main() {
+    uint gid = gl_WorkGroupID.x;
+    uint h = gid % p.n_heads;
+    uint row = gid / p.n_heads;
+    if (row >= p.width) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint head_dim = p.head_dim;
+    uint pos_start = w[p.pos_ptr];
+    uint ctx_lo = w[p.ctx_ptr];
+    uint n_ctx = w[p.ctx_ptr + 1u];
+    uint kvh = h / (p.n_heads / p.n_kv_heads);
+    uint qbase = p.q + (row * p.n_heads + h) * head_dim;
+    for (uint d = tid; d < head_dim; d += 64u) {
+        sh_q[d] = f32_at(qbase + d);
+        sh_acc[d] = 0.0;
+    }
+    barrier();
+    uint n_keys = n_ctx + p.width;
+    float scale = inversesqrt(float(head_dim));
+    float m = -3.4e38;
+    float l = 0.0;
+    for (uint k0 = 0u; k0 < n_keys; k0 += 64u) {
+        uint tid_key = k0 + tid;
+        float score = -3.4e38;
+        if (tid_key < n_keys) {
+            float dot = 0.0;
+            if (tid_key < n_ctx) {
+                uint ctx_pos = ctx_lo + tid_key;
+                uint slot = ctx_pos & p.ring_mask;
+                uint kbase = p.kcache + slot * p.kv_words + kvh * head_dim;
+                for (uint d = 0u; d < head_dim; ++d)
+                    dot += sh_q[d] * f32_at(kbase + d);
+            } else {
+                uint br = tid_key - n_ctx;
+                uint kbase = p.kb + (br * p.n_kv_heads + kvh) * head_dim;
+                for (uint d = 0u; d < head_dim; ++d)
+                    dot += sh_q[d] * f32_at(kbase + d);
+            }
+            score = dot * scale;
+        }
+        sh_sc[tid] = score;
+        barrier();
+        if (tid == 0u) {
+            uint nb = min(64u, n_keys - k0);
+            float mx = -3.4e38;
+            for (uint j = 0u; j < nb; ++j) mx = max(mx, sh_sc[j]);
+            sh_red[0] = mx;
+        }
+        barrier();
+        float new_m = max(m, sh_red[0]);
+        float alpha = exp(m - new_m);
+        float pv = 0.0;
+        if (tid_key < n_keys) pv = exp(score - new_m);
+        sh_prob[tid] = pv;
+        barrier();
+        if (tid == 0u) {
+            uint nb = min(64u, n_keys - k0);
+            float sm = 0.0;
+            for (uint j = 0u; j < nb; ++j) sm += sh_prob[j];
+            sh_red[1] = sm;
+        }
+        for (uint d = tid; d < head_dim; d += 64u) {
+            float acc = sh_acc[d] * alpha;
+            for (uint j = 0u; j < 64u && k0 + j < n_keys; ++j) {
+                float prob = sh_prob[j];
+                if (prob == 0.0) continue;
+                uint key = k0 + j;
+                float v;
+                if (key < n_ctx) {
+                    uint ctx_pos = ctx_lo + key;
+                    uint slot = ctx_pos & p.ring_mask;
+                    uint vbase = p.vcache + slot * p.kv_words + kvh * head_dim;
+                    v = f32_at(vbase + d);
+                } else {
+                    uint br = key - n_ctx;
+                    uint vbase = p.vb + (br * p.n_kv_heads + kvh) * head_dim;
+                    v = f32_at(vbase + d);
+                }
+                acc += prob * v;
+            }
+            sh_acc[d] = acc;
+        }
+        barrier();
+        l = l * alpha + sh_red[1];
+        m = new_m;
+        barrier();
+    }
+    uint obase = p.outv + (row * p.n_heads + h) * head_dim;
+    float inv_l = l > 0.0 ? 1.0 / l : 0.0;
+    for (uint d = tid; d < head_dim; d += 64u)
+        w[obase + d] = floatBitsToUint(sh_acc[d] * inv_l);
+}

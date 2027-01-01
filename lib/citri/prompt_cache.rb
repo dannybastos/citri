@@ -210,7 +210,7 @@ module Citri
     Resident = Struct.new(:checkpoints, :pieces, :used, :saved, :prompt_end, :turn)
     # A request, which waits for the GPU between its turns, its conversation in
     # a slot or a session. ids, text and offset: as generate gets them.
-    Turn = Struct.new(:waiting, :slot, :session, :ids, :text, :offset)
+    Turn = Struct.new(:waiting, :slot, :session, :ids, :text, :offset, :requested)
     attr_reader :cached_tokens
 
     # sessions: has no effect (deprecated, as is @session_limit, which engines
@@ -239,12 +239,24 @@ module Citri
     # from the engine: what the saved state depends on, such as the model
     # files and the options that change its layout. Returns the tokens and
     # bytes written.
-    def save_session(path) = @gpu.synchronize { write_session(path) }
+    def save_session(path, slot: nil)
+      @gpu.synchronize do
+        return write_session(path) if slot.nil?
+        slot = validate_slot(slot)
+        previous = @slot
+        use(slot)
+        begin
+          write_session(path)
+        ensure
+          use(previous) if @target
+        end
+      end
+    end
 
     # Makes the session saved at path the live one, parking the live
     # session first as a switch between conversations does. Returns the
-    # tokens and bytes read.
-    def restore_session(path) = @gpu.synchronize { read_session(path) }
+    # tokens and bytes read. With slot:, restores into that resident slot.
+    def restore_session(path, slot: nil) = @gpu.synchronize { read_session(path, slot: slot) }
 
     # Saves the conversation that would leave its slot next, so that the request
     # that needs the slot does not wait for that. For after a response: it runs
@@ -288,9 +300,19 @@ module Citri
     # system_end: the tokens up to the end of the system message, if there is
     # one, for a checkpoint that other conversations with it can go on from.
     # key: has no effect (deprecated): the cache goes by the prompt alone.
-    def generate(ids, limit, sampling:, seed:, reuse:, system_end: nil, text: nil, offset: nil, key: nil, timings: nil, &emit)
-      turn = Turn.new(false, nil, nil, ids, text, offset)
+    def generate(ids, limit, sampling:, seed:, reuse:, system_end: nil, text: nil, offset: nil, key: nil, timings: nil, slot: nil, &emit)
+      validate_slot(slot) unless slot.nil?
+      turn = Turn.new(false, nil, nil, ids, text, offset, slot)
       @gpu.synchronize(turn) { generate_session(ids, limit, sampling, seed, reuse, system_end, timings, turn, &emit) }
+    end
+
+    # Validates a slot requested by an API caller (resident_sessions slots,
+    # numbered from 0).
+    def validate_slot(slot)
+      unless slot.is_a?(Integer) && slot.between?(0, resident_sessions - 1)
+        raise ArgumentError, "slot must be an integer in 0...#{resident_sessions}, not #{slot.inspect}"
+      end
+      slot
     end
 
     # The device state went while the request waited for the GPU.
@@ -310,18 +332,24 @@ module Citri
       [tokens.size, bytes]
     end
 
-    def read_session(path)
+    def read_session(path, slot: nil)
       raise ArgumentError, 'this engine cannot save sessions' unless respond_to?(:fingerprint)
       join_pending_snapshot
       raise ArgumentError, 'the engine has no device state yet' unless @target
+      slot = validate_slot(slot) unless slot.nil?
       File.open(path, 'rb') do |io|
         saved = SessionFile.read(io)
         raise ArgumentError, 'the session was saved for another model or setup' unless saved['fingerprint'] == fingerprint
         tokens = saved.fetch('tokens')
         raise ArgumentError, "the session's #{tokens.size} tokens exceed the context" if tokens.size > @capacity
         raise ArgumentError, 'the session K/V does not match this model' unless saved['kv_bytes'] == @target.kv_bytes(tokens.size)
-        use(spare_slot)
-        park
+        if slot.nil?
+          use(spare_slot)
+          park
+        else
+          use(slot)
+          park unless @saved || live_tokens.empty?
+        end
         self.checkpoints = {}
         trim_pieces(0)
         @used = @clock += 1
@@ -345,7 +373,8 @@ module Citri
       boundary = ids.size - 1
       @bound, @timings, @request = [sampling, boundary], timings, turn
       bind(*@bound, **on) if on.empty? || !@target
-      position = select_session(ids,boundary,reuse)
+      position = select_session(ids,boundary,reuse, only: turn.requested)
+      timings.slot = @slot if timings.respond_to?(:slot=)
       abandon_write_back
       unless position == live_position
         restore(position)
@@ -448,6 +477,7 @@ module Citri
       @saved, @turn = false, nil
       REQUEST_STATE.zip(state) { |name, value| instance_variable_set(name, value) }
       bind(*@bound, **on)
+      @timings&.slot = @slot if @timings.respond_to?(:slot=)
       evict_for(0)
     end
 
@@ -593,7 +623,8 @@ module Citri
     # Puts the conversation that shares the most with ids on the device, as the
     # live one, and returns the position to continue from. copy: whether the
     # beginning of a conversation in a slot may be copied to another one.
-    def select_session(ids, boundary, reuse, copy: true)
+    def select_session(ids, boundary, reuse, copy: true, only: nil)
+      return select_for_slot(ids, boundary, reuse, only) if only
       last = @slot
       best = nil # a slot or a session
       position = 0
@@ -648,6 +679,31 @@ module Citri
       @used = @clock
       evict_for(0, needed: [@checkpoints[position]])
       position
+    end
+
+    # A request that asks for a resident slot (API slot:) keeps that slot; a
+    # previous conversation there is parked to the sessions first if the new
+    # prompt does not go on from it.
+    def select_for_slot(ids, boundary, reuse, slot)
+      last = @slot
+      use(slot)
+      position = reuse ? reusable(tokens_in(slot), @checkpoints, ids, boundary) : 0
+      if reuse && position.positive?
+        @used = @clock += 1
+        return position
+      end
+      if tokens_in(slot).empty? && position.zero?
+        @used = @clock += 1 unless slot == last
+        return 0
+      end
+      park unless @saved
+      self.checkpoints = {}
+      trim_pieces(0)
+      @prompt_end = 0
+      @saved = false
+      @used = @clock += 1
+      restore(0)
+      0
     end
 
     def checkpoints_in(slot) = slot == @slot ? @checkpoints : @residents[slot]&.checkpoints || {}

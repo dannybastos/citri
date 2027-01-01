@@ -1,0 +1,40 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+// DSpark context feature mix: for each row (position), out =
+// rms_norm(sum_k mix[k] * features[k]) * norm_weight. Features are
+// [rows][n_target][n_embd] F32 in the arena; mix is [n_target] F32 and norm
+// [n_embd] F32. One 256-thread workgroup per row, one reduction barrier.
+layout(local_size_x=256) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform P {
+    uint features, mix, norm, outv, n_target, n_embd, eps_bits, rows;
+} p;
+#include "common.glsl"
+shared float red[8];
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (row >= p.rows) return;
+    uint fbase = p.features + row * p.n_target * p.n_embd;
+    // Each thread may own several columns; accumulate their squares.
+    float sum = 0.0;
+    for (uint j = tid; j < p.n_embd; j += 256u) {
+        float v = 0.0;
+        for (uint k = 0u; k < p.n_target; ++k)
+            v += f32_at(p.mix + k) * f32_at(fbase + k * p.n_embd + j);
+        sum += v * v;
+    }
+    float wsum = subgroupClusteredAdd(sum, 32);
+    if ((tid & 31u) == 0u) red[tid >> 5] = wsum;
+    barrier();
+    float total = red[0] + red[1] + red[2] + red[3] + red[4] + red[5] + red[6] + red[7];
+    float inv = 1.0 / sqrt(total / float(p.n_embd) + uintBitsToFloat(p.eps_bits));
+    uint obase = p.outv + row * p.n_embd;
+    for (uint j = tid; j < p.n_embd; j += 256u) {
+        float v = 0.0;
+        for (uint k = 0u; k < p.n_target; ++k)
+            v += f32_at(p.mix + k) * f32_at(fbase + k * p.n_embd + j);
+        v = v * inv * f32_at(p.norm + j);
+        w[obase + j] = floatBitsToUint(v);
+    }
+}

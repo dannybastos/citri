@@ -2,6 +2,7 @@ require_relative 'base'
 require_relative 'compute'
 require_relative 'weights'
 require_relative 'model'
+require_relative 'kv_layout'
 
 class Citri::Engine::Inkling2::RX7900XTX
   # Inkling-2-Mini decode (one token) and batched prefill (2^n tokens) over
@@ -14,9 +15,10 @@ class Citri::Engine::Inkling2::RX7900XTX
       rmsnorm f32matvec quant_matvec conv mix control_apply router_topk situ
       softcap fill_zero quantize_x quant_matvec_tiled f32matvec_tiled
       attn_prep attn_split attn_combine f32matmul moe_plan moe_gate_up_situ moe_down
+      attn_prep_q8 attn_split_q8 attn_prep_had attn_prep_q8_had
       moe_gate_up_situ_wmma moe_down_wmma
       quant_matvec_list quant_matvec_list_wmma quant_matvec_wmma
-      rmsnorm_q rmsnorm2 control_gf
+      rmsnorm_q rmsnorm2 control_gf argmax_rows
     ].freeze
     # Kernels that index cooperative-matrix accumulator fragments by hand and
     # therefore need the device's fragment layout: they are registered with
@@ -75,19 +77,21 @@ class Citri::Engine::Inkling2::RX7900XTX
     # Temporaries are allocated from the shared scratch base (all schedules
     # reuse it; only one runs at a time) and released per layer.
     class Schedule
-      attr_reader :ops, :marks
-      attr_accessor :scratch, :input_ranges, :output_range, :rows, :links, :out_offset
+      attr_reader :ops, :marks, :tap_outputs
+      attr_accessor :scratch, :input_ranges, :output_range, :rows, :links, :out_offset, :extra_outputs
 
       def initialize(base_words)
         @words = @peak = base_words
         @ops = []
         @marks = {}
+        @tap_outputs = []
         @scratch = 0
         @input_ranges = []
         @output_range = [0, 0]
         @links = []
         @out_offset = 0
         @rows = 1
+        @extra_outputs = []
         @qx_cache = {}
       end
 
@@ -116,23 +120,34 @@ class Citri::Engine::Inkling2::RX7900XTX
         row.fill(0, row.size...16)
         @ops << [name, row, groups]
       end
+
+      # Device-to-device copy of a tap/state range inside the same arena.
+      def copy(dst_words, src_words, bytes, output_bytes)
+        @ops << [:copy, [dst_words * 4, src_words * 4, bytes], 0]
+        @tap_outputs << [dst_words * 4, output_bytes]
+      end
     end
 
     # A set of physical layers sharing one Vulkan context/arena. Core groups
     # record one schedule per loop pass and row width; other groups only pass 0.
     class Group
-      attr_reader :bytes, :modes, :ctx, :state_ranges, :global_kv, :kv_scratch, :input_names, :max_rows
+      attr_reader :bytes, :modes, :ctx, :kv_scratch, :input_names, :max_rows
 
       def initialize(model, layers:, initial_blocks:, pass_slots:, capacity:, head: false, max_rows: 1, inputs: nil,
-                     alt_output: false)
+                     alt_output: false, kv_type: KVLayout::F16, hadamard: false, taps: [], slots: 1)
         @model = model
+        @slots = slots
+        @kv_type = KVLayout.normalize(kv_type)
+        @kv_words = KVLayout.words_per_position(@kv_type)
+        @hadamard = !!hadamard
         @layers = layers
         @initial_blocks = initial_blocks
         @pass_slots = pass_slots
         @capacity = capacity
         @head = head
-        @max_rows = head ? 1 : max_rows
+        @max_rows = max_rows
         @alt_output = alt_output
+        @target_taps = taps.map(&:to_i).uniq.sort
         # Decode schedules copy their inputs on the device like the batched
         # ones (CITRON_NO_LINKS=1 keeps the per-group host path for A/B).
         @decode_links = ENV['CITRON_NO_LINKS'].to_s.empty?
@@ -142,11 +157,13 @@ class Citri::Engine::Inkling2::RX7900XTX
         @tables = File.binread(File.join(ROOT, 'build/iq-tables.bin')) + IQ4_PAIR_LUT + Q2_0_LUT
         @tables_offset = alloc_words(@tables.bytesize / 4)
         @tensors = {}
-        @kv_base = {}
+        @kv_base = Array.new(@slots) { {} }
         @kv_ring = {}
         @kv_cap = {}
-        @conv_base = {}
-        @state_ranges = []
+        @conv_base = Array.new(@slots) { {} }
+        @state_ranges_all = Array.new(@slots) { [] }
+        @verify_ranges_all = Array.new(@slots) { [] }
+        @global_kv_all = Array.new(@slots) { {} }
         @links = {}
         @keep_temporaries = !ENV['CITRI_INK_CAPTURE'].to_s.empty?
         @input_names = ((inputs || ([:hidden] + @initial_blocks + (@pass_slots.size > 1 ? %i[bank passout] : []))).flatten + %i[pos tau]).uniq
@@ -154,6 +171,7 @@ class Citri::Engine::Inkling2::RX7900XTX
         allocate_fusion_desc
         allocate_state
         allocate_io
+        allocate_taps
         @temp_base = @words
         @schedules = {}
         @modes = @pass_slots.size
@@ -199,19 +217,23 @@ class Citri::Engine::Inkling2::RX7900XTX
         # schedules pick the WMMA kernels and the shader path for this device.
         @matrix_layout = Compute.probe_matrix_layout(gpu_index)
         @matrix_cores = @matrix_layout != 0
-        @modes.times do |pass|
-          ([1] + (@head ? [] : @widths)).each do |rows|
-            s = build_schedule(pass, rows)
-            @schedules[Compute::Mode.pass(pass, rows)] = s
-            @words = [@words, s.peak].max
+        head_widths = @head ? @widths : @widths
+        @slots.times do |state|
+          @modes.times do |pass|
+            ([1] + head_widths).each do |rows|
+              next if @head && rows > 8 && !@target_taps.include?(48)
+              s = build_schedule(pass, rows, state)
+              @schedules[Compute::Mode.pass(pass, rows, slot: state)] = s
+              @words = [@words, s.peak].max
+            end
           end
-        end
-        if @state_ranges.any?
-          reset = Schedule.new(@temp_base)
-          @state_ranges.each do |offset, words|
-            reset.emit('fill_zero', [offset, words], (words + 63) / 64)
+          if @state_ranges_all[state].any?
+            reset = Schedule.new(@temp_base)
+            @state_ranges_all[state].each do |offset, words|
+              reset.emit('fill_zero', [offset, words], (words + 63) / 64)
+            end
+            @schedules[Compute::Mode.reset(state)] = reset
           end
-          @schedules[Compute::Mode::RESET] = reset
         end
         @bytes = @words * 4
         @capture_marks = {}
@@ -263,6 +285,10 @@ class Citri::Engine::Inkling2::RX7900XTX
         Compute.read(@ctx, output_offset_for(pass), output_words(rows) * 4)
       end
 
+      def read_argmax(rows)
+        Compute.read(@ctx, @argmax_offset, rows * 4).unpack('L<*')
+      end
+
       def read_capture(name)
         _, offset, words = @capture_marks.fetch(name)
         Compute.read(@ctx, offset, words * 4)
@@ -274,25 +300,43 @@ class Citri::Engine::Inkling2::RX7900XTX
         nil
       end
 
-      def reset_state!
-        run(Compute::Mode::RESET) if @schedules.key?(Compute::Mode::RESET)
+      def reset_state!(slot: nil)
+        states = slot.nil? ? (0...@slots).to_a : [slot]
+        states.each do |state|
+          mode = Compute::Mode.reset(state)
+          run(mode) if @schedules.key?(mode)
+        end
       end
+
+      def state_ranges(state = 0) = @state_ranges_all.fetch(state)
+      def verify_ranges(state = 0) = @verify_ranges_all.fetch(state)
+      def global_kv(state = 0) = @global_kv_all.fetch(state)
 
       # The state ranges read from the host staging buffer after a STATE_OUT
       # run, one string per range.
-      def read_state
-        @state_ranges.map { |offset, words| Compute.read(@ctx, offset, words * 4) }
+      def read_state(state = 0)
+        state_ranges(state).map { |offset, words| Compute.read(@ctx, offset, words * 4) }
       end
 
       # Writes the parts (nil: zeros) into the host staging buffer, for a
       # STATE_IN run.
-      def write_state(parts)
-        @state_ranges.each_with_index do |(offset, words), i|
+      def write_state(parts, state = 0)
+        state_ranges(state).each_with_index do |(offset, words), i|
           Compute.write(@ctx, offset, parts ? parts.fetch(i) : "\0" * (words * 4))
         end
       end
 
-      def kv_base(slot) = @kv_base.fetch(slot)
+      def read_verify_state(state = 0)
+        verify_ranges(state).map { |offset, words| Compute.read(@ctx, offset, words * 4) }
+      end
+
+      def write_verify_state(parts, state = 0)
+        verify_ranges(state).each_with_index do |(offset, words), i|
+          Compute.write(@ctx, offset, parts ? parts.fetch(i) : "\0" * (words * 4))
+        end
+      end
+
+      def kv_base(slot, state = 0) = @kv_base.fetch(state).fetch(slot)
 
       # Profiling: the dispatches of a schedule (in recorded order) and the
       # GPU milliseconds of the last run, when timestamps were recorded
@@ -332,7 +376,7 @@ class Citri::Engine::Inkling2::RX7900XTX
       end
 
       def output_words(rows)
-        @head ? @model.vocab_size_unpadded : rows * EMBED
+        @head ? rows * @model.vocab_size_unpadded : rows * EMBED
       end
 
       def allocate_weights
@@ -430,22 +474,27 @@ class Citri::Engine::Inkling2::RX7900XTX
 
       def allocate_state
         unless @head
-          @global_kv = {}
           @pass_slots.flatten.uniq.each do |slot|
             swa = @model.swa_slot?(slot)
             cap = swa ? RING : @capacity
-            @kv_base[slot] = alloc_words(cap * N_KV)
             @kv_ring[slot] = swa ? RING : 0
             @kv_cap[slot] = cap
-            @global_kv[slot] = @kv_base[slot] unless swa
-            # The sliding-window K/V is a ring read by position, so its content
-            # at a checkpoint travels with the conv state; the global K/V is
-            # the prompt cache's K/V, transferred by position.
-            @state_ranges << [@kv_base[slot], cap * N_KV] if swa
-            @conv_base[slot] = alloc_words(3 * STATE_STRIDE)
-            @state_ranges << [@conv_base[slot], 3 * STATE_STRIDE]
+            # Cada slot residente tem seus próprios rings SWA, short-conv e
+            # K/V global (as arenas de cada conversation slot são isoladas).
+            @slots.times do |state|
+              @kv_base[state][slot] = alloc_words(cap * @kv_words)
+              @global_kv_all[state][slot] = @kv_base[state][slot] unless swa
+              # The sliding-window K/V is a ring read by position, so its content
+              # at a checkpoint travels with the conv state; the global K/V is
+              # the prompt cache's K/V, transferred by position. Each slot has
+              # KVLayout.words_per_position(@kv_type) words per position.
+              @state_ranges_all[state] << [@kv_base[state][slot], cap * @kv_words] if swa
+              @conv_base[state][slot] = alloc_words(3 * STATE_STRIDE)
+              @state_ranges_all[state] << [@conv_base[state][slot], 3 * STATE_STRIDE]
+              @verify_ranges_all[state] << [@conv_base[state][slot], 3 * STATE_STRIDE]
+            end
           end
-          @kv_scratch = [alloc_words(KV_SCRATCH_WORDS), KV_SCRATCH_WORDS] if @global_kv.any?
+          @kv_scratch = [alloc_words(KV_SCRATCH_WORDS), KV_SCRATCH_WORDS] if @global_kv_all[0].any?
         end
       end
 
@@ -462,14 +511,58 @@ class Citri::Engine::Inkling2::RX7900XTX
           @input_sizes[key] = words
         end
         @output_words = @head ? @model.vocab_size_unpadded : EMBED
-        @output_offset = alloc_words(@output_words * @max_rows)
+        @output_rows = @head ? [@max_rows, 8].min : @max_rows
+        @output_offset = alloc_words(@output_words * @output_rows)
         @output_slots = [@output_offset]
-        (1...@pass_slots.size).each { @output_slots << alloc_words(@output_words * @max_rows) } if @alt_output
+        (1...@pass_slots.size).each { @output_slots << alloc_words(@output_words * @output_rows) } if @alt_output
+        @argmax_offset = alloc_words(8) if @head
         @input_staging_ranges = @input_names.map { |key| [@slot_offset[key] * 4, @input_sizes[key] * 4] }
-        @output_staging_ranges = @output_slots.map { |off| [off * 4, @output_words * @max_rows * 4] }
+        @output_staging_ranges = @output_slots.map { |off| [off * 4, @output_words * @output_rows * 4] }
+        @output_staging_ranges << [@argmax_offset * 4, 8 * 4] if @head
       end
 
-      def build_schedule(pass, rows)
+      # Captured target layer-input visits (DSpark target features) owned by
+      # this group: one persistent [max_rows][EMBED] buffer per visited layer.
+      def group_visits
+        if @head
+          [48]
+        else
+          visits = []
+          @pass_slots.each_with_index do |slots, pass|
+            @layers.each do |phys|
+              visits << self.class.visit_for(@model, phys, pass)
+            end
+          end
+          visits.uniq
+        end
+      end
+
+      def self.visit_for(model, phys, pass)
+        if phys < model.loop_start
+          phys
+        elsif phys < model.loop_end
+          model.loop_start + pass * (model.loop_end - model.loop_start) + (phys - model.loop_start)
+        else
+          visits_core = model.loop_start + model.loop_count * (model.loop_end - model.loop_start)
+          visits_core + (phys - model.loop_end)
+        end
+      end
+
+      def allocate_taps
+        @tap_offsets = {}
+        (@target_taps & group_visits).each do |visit|
+          @tap_offsets[visit] = alloc_words(@max_rows * EMBED)
+        end
+      end
+
+      def capture_tap(s, visit, cur, rows)
+        return unless @tap_offsets.key?(visit)
+        off = @tap_offsets.fetch(visit)
+        bytes = rows * EMBED * 4
+        s.copy(off, cur, bytes, bytes)
+      end
+
+      def build_schedule(pass, rows, state = 0)
         s = Schedule.new(@temp_base)
         s.rows = rows
         linked = rows > 1 || @decode_links
@@ -488,10 +581,11 @@ class Citri::Engine::Inkling2::RX7900XTX
         end
         # Only single-token runs copy their output back to the host staging
         # (logits, loop segments, captures); batched rows stay on the device.
-        s.output_range = rows == 1 ? [s.out_offset * 4, output_words(rows) * 4] : nil
         if @head
-          build_head(s)
+          s.output_range = rows <= 8 ? [s.out_offset * 4, output_words(rows) * 4] : nil
+          build_head(s, taps_only: rows > 8)
         else
+          s.output_range = rows == 1 ? [s.out_offset * 4, output_words(rows) * 4] : nil
           moe_scratch = allocate_moe_scratch(s, rows)
           slots = @pass_slots.fetch(pass)
           blocks = @initial_blocks.map { |key| @slot_offset.fetch(key) }
@@ -500,7 +594,8 @@ class Citri::Engine::Inkling2::RX7900XTX
           @layers.each_with_index do |phys, i|
             slot = slots.fetch(i)
             last = i == @layers.size - 1
-            cur = build_layer(s, phys, slot, cur, blocks, loop_ctx, last, moe_scratch)
+            capture_tap(s, self.class.visit_for(@model, phys, pass), cur, rows)
+            cur = build_layer(s, phys, slot, cur, blocks, loop_ctx, last, moe_scratch, state)
           end
         end
         s
@@ -585,8 +680,10 @@ class Citri::Engine::Inkling2::RX7900XTX
           # is only kept for the scalar fallback: with the integer chunk path
           # the tiled kernel is 4x faster on the head (0.9 vs 17 ms/token).
           if rows <= 4096 || qx != 0
-            if batch > 1 && qx != 0 && @matrix_cores
-              # Cooperative-matrix tiles of 64 rows x 32 tokens (flattened grid).
+            if batch >= 16 && qx != 0 && @matrix_cores
+              # Cooperative-matrix tiles of 64 rows x 32 tokens (flattened
+              # grid). Verification widths 2/4/8 stay on the tiled kernel so
+              # their arithmetic matches single-token decode bit for bit.
               s.emit('quant_matvec_wmma', params, ((rows + 63) / 64) * ((batch + 31) / 32))
             else
               s.emit('quant_matvec_tiled', params, rows)
@@ -663,7 +760,7 @@ class Citri::Engine::Inkling2::RX7900XTX
       #   state slot at ch_offset + channels (the attention k/v pair, one
       #   dispatch for both).
       def conv(s, cur, info, slot, ch_offset:, channels:, dyn: 0, n_heads: 0, inv: INV5, out: nil, add: 0,
-               combine: nil, pair: nil)
+               combine: nil, pair: nil, state: 0)
         rows = s.rows
         out ||= s.alloc(rows * channels)
         cur_b = out_b = weight_b = dyn_b = 0
@@ -681,7 +778,7 @@ class Citri::Engine::Inkling2::RX7900XTX
           cur = jobs
           combw = weights
         end
-        s.emit('conv', [cur, out, info[:offset], @conv_base.fetch(slot), ch_offset, channels, dyn, n_heads,
+        s.emit('conv', [cur, out, info[:offset], @conv_base.fetch(state).fetch(slot), ch_offset, channels, dyn, n_heads,
                         bits(inv), rows, add, cur_b, weight_b, dyn_b, out_b, combw], groups)
         out
       end
@@ -713,7 +810,7 @@ class Citri::Engine::Inkling2::RX7900XTX
         # Batched rows with the integer path use the cooperative-matrix tiles
         # (64 rows x 32 jobs per workgroup, one workgroup per (row tile,
         # expert)); decode keeps the per-(row, job) chunk kernels.
-        wmma = !decode && @matrix_cores && qx_norm.positive? && fast_quant?(down_info)
+        wmma = !decode && rows >= 16 && @matrix_cores && qx_norm.positive? && fast_quant?(down_info)
         s.emit('moe_plan', [ids, scratch[:counts], scratch[:order], jobs, rows], N_EXPERT) unless decode
         order = decode ? ids : scratch[:order]
         s.emit(wmma ? 'moe_gate_up_situ_wmma' : 'moe_gate_up_situ',
@@ -741,7 +838,7 @@ class Citri::Engine::Inkling2::RX7900XTX
         outs = ATTN_JOBS.fetch(kind).map { |key, name, idx| [key, name, idx, layer_tensor(phys, name)] }
         outs.each { |o| o << s.alloc(rows * o[3][:rows]) }
         out = {}
-        wmma = rows > 1 && @matrix_cores
+        wmma = rows >= 16 && @matrix_cores
         outs.group_by { |o| o[2] }.sort.each do |input_idx, list|
           x = inputs[input_idx]
           qx = list.any? { |o| fast_quant?(o[3]) } ? quantize_input(s, x, EMBED) : 0
@@ -782,7 +879,18 @@ class Citri::Engine::Inkling2::RX7900XTX
         out
       end
 
-      def build_layer(s, phys, slot, cur, blocks, loop_ctx, last, moe_scratch)
+      # Shaders of the KV layout selected for this graph: the F16 baseline or
+      # the Q8_0 variants (same sources compiled with -DKV_Q8_0).
+      def attn_prep_shader
+        base = @kv_type == KVLayout::Q8_0 ? 'attn_prep_q8' : 'attn_prep'
+        @hadamard ? "#{base}_had" : base
+      end
+
+      def attn_split_shader
+        @kv_type == KVLayout::Q8_0 ? 'attn_split_q8' : 'attn_split'
+      end
+
+      def build_layer(s, phys, slot, cur, blocks, loop_ctx, last, moe_scratch, state = 0)
         rows = s.rows
         mark = s.words
         # The layer's output survives to the next layer; its temporaries are
@@ -836,25 +944,26 @@ class Citri::Engine::Inkling2::RX7900XTX
         vconv = s.alloc(rows * N_KV)
         conv(s, kraw, layer_tensor(phys, 'attn_k_conv.weight'), slot, ch_offset: 0, channels: N_KV,
              dyn: dyn_k, n_heads: swa ? 0 : N_HEAD_KV, inv: inv, out: kconv,
-             pair: [layer_tensor(phys, 'attn_v_conv.weight'), vraw, dyn_v, vconv])
+             pair: [layer_tensor(phys, 'attn_v_conv.weight'), vraw, dyn_v, vconv], state: state)
 
         tau_off = swa ? 0 : @slot_offset[:tau]
         qk_clip = @model.arch('attention.qk_clip')
         rel_clip = @model.arch('attention.relative_clip')
-        kv_base = @kv_base.fetch(slot)
+        kv_base = @kv_base.fetch(state).fetch(slot)
         ring = @kv_ring.fetch(slot)
         cap = @kv_cap.fetch(slot)
         pos = @slot_offset[:pos]
-        # attn_prep fuses the three L2 clips, the value RMSNorm and the F16 K/V
+        # attn_prep fuses the three L2 clips, the value RMSNorm and the K/V
         # ring store (the old l2clip x3 + rmsnorm + kv_store dispatches). The
-        # shader derives the ring size from tau_off (SWA: no tau, ring RING;
-        # global: tau and a linear cache), so keep both in sync with @kv_ring.
+        # shader variant writes F16 or Q8_0 according to @kv_type. It derives
+        # the ring size from tau_off (SWA: no tau, ring RING; global: tau and
+        # a linear cache), so keep both in sync with @kv_ring.
         raise 'attn_prep expects ring RING iff no tau' if (ring.zero? == tau_off.zero?)
         qclip = s.alloc(rows * N_HEAD * HEAD_DIM)
         kclip = s.alloc(rows * N_HEAD_KV * HEAD_DIM)
         vnorm = s.alloc(rows * N_HEAD_KV * HEAD_DIM)
         rclip = s.alloc(rows * N_HEAD * N_REL)
-        s.emit('attn_prep', [qraw, qclip, layer_tensor(phys, 'attn_q_clip.weight')[:offset],
+        s.emit(attn_prep_shader, [qraw, qclip, layer_tensor(phys, 'attn_q_clip.weight')[:offset],
                              kconv, kclip, vconv, vnorm,
                              rraw, rclip, layer_tensor(phys, 'attn_rel_clip.weight')[:offset],
                              kv_base, pos, bits(qk_clip), bits(rel_clip), tau_off,
@@ -883,7 +992,7 @@ class Citri::Engine::Inkling2::RX7900XTX
         end
         n_split = rows == 1 ? ATTN_SPLITS : 1
         partials = s.alloc(rows * N_HEAD * n_split * ATTN_PART_WORDS)
-        s.emit('attn_split', [qclip, rclip, layer_tensor(phys, 'attn_rel_bias.weight')[:offset], sinks,
+        s.emit(attn_split_shader, [qclip, rclip, layer_tensor(phys, 'attn_rel_bias.weight')[:offset], sinks,
                               kv_base, pos, ring, N_HEAD, N_HEAD_KV, HEAD_DIM, RING, N_REL,
                               n_split, partials], rows * N_HEAD * n_split)
         s.emit('attn_combine', [partials, n_split, N_HEAD, HEAD_DIM, gate_proj, gated, qx], rows * N_HEAD)
@@ -895,7 +1004,7 @@ class Citri::Engine::Inkling2::RX7900XTX
         blocks << inp_sa if boundary
         cur = s.alloc(rows * EMBED)
         conv(s, wo, layer_tensor(phys, 'attn_post_conv.weight'), slot, ch_offset: 2 * N_KV,
-             channels: EMBED, inv: INV5, out: cur, add: boundary ? 0 : inp_sa)
+             channels: EMBED, inv: INV5, out: cur, add: boundary ? 0 : inp_sa, state: state)
         s.marks["attn_out-#{slot}"] = [cur, EMBED] if rows == 1
 
         ffn_inp = cur
@@ -926,24 +1035,32 @@ class Citri::Engine::Inkling2::RX7900XTX
         moe_batch(s, ffn_norm, ids, phys, rows, moe_scratch)
         ffn_conv = conv(s, 0, layer_tensor(phys, 'ffn_post_conv.weight'), slot, ch_offset: 2 * N_KV + EMBED,
                         channels: EMBED, inv: INV5, out: out, add: ffn_inp,
-                        combine: [weights, moe_scratch[:down], N_USED])
+                        combine: [weights, moe_scratch[:down], N_USED], state: state)
         s.marks["ffn_out-#{slot}"] = [out, EMBED] if rows == 1
         s.marks["l_out-#{slot}"] = [out, EMBED] if rows == 1
         s.release(held) unless @keep_temporaries
         out
       end
 
-      def build_head(s)
+      def build_head(s, taps_only: false)
+        rows = s.rows
         states = %i[b0 b6 b12 b18 hidden].map { |key| @slot_offset.fetch(key) }
         query = tensor('output_res_query.weight')
         mixed = mix(s, states, query[:offset], 1)
-        normed = rmsnorm(s, mixed, n: EMBED, weight: tensor('output_norm.weight')[:offset],
+        normed = rmsnorm(s, mixed, n: EMBED, rows: rows, weight: tensor('output_norm.weight')[:offset],
                          quant: fast_quant?(tensor('output.weight')))
-        s.marks['result_norm'] = [normed, EMBED]
+        capture_tap(s, 48, normed, rows)
+        return if taps_only
+        s.marks['result_norm'] = [normed, EMBED] if rows == 1
         logits = matvec(s, tensor('output.weight'), normed)
         cap = bits(@model.arch('final_logit_softcapping'))
-        s.emit('softcap', [logits, @output_offset, @output_words, cap], (@output_words + 63) / 64)
-        s.marks['result_output'] = [@output_offset, @output_words]
+        total = rows * @output_words
+        s.emit('softcap', [logits, @output_offset, total, cap], (total + 63) / 64)
+        s.marks['result_output'] = [@output_offset, @output_words] if rows == 1
+        if rows > 1 && rows <= 8
+          s.emit('argmax_rows', [@output_offset, @argmax_offset, @output_words], rows)
+          s.extra_outputs << [@argmax_offset * 4, 8 * 4]
+        end
       end
 
       def shader_path(name)
@@ -982,19 +1099,20 @@ class Citri::Engine::Inkling2::RX7900XTX
 
       def zero_state
         buffer = Compute.mapped(@ctx)
-        @state_ranges.each { |offset, words| buffer[offset * 4, words * 4] = "\0" * (words * 4) }
+        @state_ranges_all.flatten(1).each { |offset, words| buffer[offset * 4, words * 4] = "\0" * (words * 4) }
       end
 
       def record_schedules
         capture_ranges = @capture_marks.values.map { |_, off, words| [off * 4, words * 4] }.uniq
         # The prompt cache copies the conv state and the K/V through the host
         # staging buffer, so those ranges stay mapped after compact_staging.
-        extra = @state_ranges.map { |off, words| [off * 4, words * 4] }
+        extra = @state_ranges_all.flatten(1).map { |off, words| [off * 4, words * 4] }
         extra << [@kv_scratch[0] * 4, @kv_scratch[1] * 4] if @kv_scratch
-        ranges = (@input_staging_ranges + @output_staging_ranges + capture_ranges + extra).uniq.sort_by(&:first)
+        tap_ranges = @tap_offsets.values.map { |off| [off * 4, @max_rows * EMBED * 4] }
+        ranges = (@input_staging_ranges + @output_staging_ranges + capture_ranges + extra + tap_ranges).uniq.sort_by(&:first)
         Compute.check(Compute.compact_staging(@ctx, ranges.flatten.pack('Q*'), ranges.size))
         @schedules.each do |mode, s|
-          if mode == Compute::Mode::RESET
+          if Compute::Mode.reset?(mode)
             Compute.check(Compute.begin_extra(@ctx, mode))
             s.ops.each do |name, params, groups|
               Compute.record(@ctx, @kernels.fetch(name), params.pack('L16'), groups)
@@ -1004,7 +1122,18 @@ class Citri::Engine::Inkling2::RX7900XTX
             record_schedule(mode, s)
           end
         end
-        Compute.record_state_transfers(@ctx, @state_ranges) if @state_ranges.any?
+        @slots.times do |state|
+          if @state_ranges_all[state].any?
+            Compute.record_state_transfers(@ctx, @state_ranges_all[state],
+                                           modes: [[Compute::Mode.state_out(slot: state), :output],
+                                                   [Compute::Mode.state_in(slot: state), :input]])
+          end
+          if @verify_ranges_all[state].any?
+            Compute.record_state_transfers(@ctx, @verify_ranges_all[state],
+                                           modes: [[Compute::Mode.state_out(slot: state, verify: true), :output],
+                                                   [Compute::Mode.state_in(slot: state, verify: true), :input]])
+          end
+        end
       end
 
       def record_schedule(mode, s)
@@ -1012,7 +1141,7 @@ class Citri::Engine::Inkling2::RX7900XTX
         # is set (otherwise it is begin_extra); for decode it only sets the
         # profile mode of the initial command buffer.
         Compute.check(Compute.begin_prompt(@ctx, mode))
-        pass = Compute::Mode.subtype(mode) / Compute::Mode::PASS_STRIDE
+        pass = (Compute::Mode.subtype(mode) % Compute::Mode::SLOT_STRIDE) / Compute::Mode::PASS_STRIDE
         s.links.each do |dst, source, port, bytes|
           if port.is_a?(Array) && port[0] == :input
             from = source.slot_offset_of(port[1]) * 4
@@ -1024,9 +1153,15 @@ class Citri::Engine::Inkling2::RX7900XTX
         end
         Compute.inputs(@ctx, s.input_ranges) unless s.input_ranges.empty?
         s.ops.each do |name, params, groups|
-          Compute.record(@ctx, @kernels.fetch(name), params.pack('L16'), groups)
+          if name == :copy
+            Compute.link(@ctx, @ctx, params[0], params[1], params[2])
+          else
+            Compute.record(@ctx, @kernels.fetch(name), params.pack('L16'), groups)
+          end
         end
         Compute.output(@ctx, s.output_range[0], s.output_range[1]) if s.output_range
+        s.extra_outputs.each { |off, bytes| Compute.output(@ctx, off, bytes) } if s.extra_outputs
+        s.tap_outputs.each { |off, bytes| Compute.output(@ctx, off, bytes) }
         @capture_marks.each_value do |m, off, words|
           Compute.output(@ctx, off * 4, words * 4) if m == mode
         end
@@ -1034,13 +1169,37 @@ class Citri::Engine::Inkling2::RX7900XTX
       end
     end
 
-    attr_reader :model, :capacity, :embedding, :last_segments, :batch
+    attr_reader :model, :capacity, :embedding, :last_segments, :batch, :slots
+    # The vision encoder of requests with images (Images): negative token IDs
+    # are image tokens whose input rows come from it (see input_hidden_rows).
+    attr_accessor :images
 
-    def initialize(model, capacity: 2048, gpu_index: nil, batch: 1)
+    def initialize(model, capacity: 2048, gpu_index: nil, batch: 1, kv_type: KVLayout::F16, hadamard: nil, taps: [], slots: 1)
       raise ArgumentError, "batch must be a power of two up to #{MAX_BATCH}, not #{batch}" unless batch.positive? && batch <= MAX_BATCH && (batch & (batch - 1)).zero?
+      unless slots.is_a?(Integer) && slots.between?(1, Compute::Mode::MAX_SLOTS)
+        raise ArgumentError, "slots must be an integer in 1...#{Compute::Mode::MAX_SLOTS}, not #{slots.inspect}"
+      end
       @model = model
+      @slots = slots
       @capacity = capacity
       @batch = batch
+      @target_taps = taps.map(&:to_i).uniq.sort
+      unless @target_taps.all? { |v| v >= 0 && v <= model.slot_count }
+        raise ArgumentError, "taps #{@target_taps.inspect} exceed model visits 0..#{model.slot_count}"
+      end
+      @kv_type = KVLayout.normalize(kv_type)
+      @kv_words = KVLayout.words_per_position(@kv_type)
+      # Hadamard nas camadas globais: default ligada no KV Q8_0 (onde doma os
+      # outliers) e desligada no F16 para preservar o baseline bit a bit;
+      # CITRI_NO_HADAMARD=1 desliga (A/B) e CITRI_HADAMARD=1 liga em F16.
+      @hadamard = if hadamard.nil?
+                    if ENV['CITRI_NO_HADAMARD'].to_s == '1' then false
+                    elsif ENV['CITRI_HADAMARD'].to_s == '1' then true
+                    else @kv_type == KVLayout::Q8_0
+                    end
+                  else
+                    !!hadamard
+                  end
       @decode_links = ENV['CITRON_NO_LINKS'].to_s.empty?
       # Cooperative-matrix layout of the device (0 none, 1 gfx11, 2 gfx12):
       # decided before the schedules are built, since they choose the kernels.
@@ -1048,35 +1207,35 @@ class Citri::Engine::Inkling2::RX7900XTX
       @matrix_cores = @matrix_layout != 0
       @embedding = Embedding.new(model)
       @pre_a = Group.new(model, layers: [0, 1, 2, 3, 4], initial_blocks: [], pass_slots: [[0, 1, 2, 3, 4]],
-                         capacity: capacity, max_rows: batch)
+                         capacity: capacity, max_rows: batch, kv_type: @kv_type, hadamard: @hadamard, taps: @target_taps, slots: @slots)
       @pre_b = Group.new(model, layers: [5], initial_blocks: [:b0], pass_slots: [[5]],
-                         capacity: capacity, max_rows: batch)
+                         capacity: capacity, max_rows: batch, kv_type: @kv_type, hadamard: @hadamard, taps: @target_taps, slots: @slots)
       @core_a1 = Group.new(model, layers: [6, 7, 8], initial_blocks: [:b0],
                            pass_slots: [[6, 7, 8], [24, 25, 26], [36, 37, 38]],
-                           capacity: capacity, max_rows: batch)
+                           capacity: capacity, max_rows: batch, kv_type: @kv_type, hadamard: @hadamard, taps: @target_taps, slots: @slots)
       @core_a2 = Group.new(model, layers: [9, 10], initial_blocks: %i[b0 b6],
                            pass_slots: [[9, 10], [27, 28], [39, 40]],
-                           capacity: capacity, max_rows: batch)
+                           capacity: capacity, max_rows: batch, kv_type: @kv_type, hadamard: @hadamard, taps: @target_taps, slots: @slots)
       @core_a3 = Group.new(model, layers: [11], initial_blocks: %i[b0 b6],
                            pass_slots: [[11], [29], [41]],
-                           capacity: capacity, max_rows: batch, alt_output: true)
+                           capacity: capacity, max_rows: batch, alt_output: true, kv_type: @kv_type, hadamard: @hadamard, taps: @target_taps, slots: @slots)
       @core_b1 = Group.new(model, layers: [12, 13, 14], initial_blocks: %i[b0 b6],
                            pass_slots: [[12, 13, 14], [30, 31, 32], [42, 43, 44]],
-                           capacity: capacity, max_rows: batch)
+                           capacity: capacity, max_rows: batch, kv_type: @kv_type, hadamard: @hadamard, taps: @target_taps, slots: @slots)
       @core_b2 = Group.new(model, layers: [15, 16], initial_blocks: %i[b0 b6 b12],
                            pass_slots: [[15, 16], [33, 34], [45, 46]],
-                           capacity: capacity, max_rows: batch)
+                           capacity: capacity, max_rows: batch, kv_type: @kv_type, hadamard: @hadamard, taps: @target_taps, slots: @slots)
       @core_b3 = Group.new(model, layers: [17], initial_blocks: %i[b0 b6 b12],
                            pass_slots: [[17], [35], [47]],
-                           capacity: capacity, max_rows: batch, alt_output: true)
+                           capacity: capacity, max_rows: batch, alt_output: true, kv_type: @kv_type, hadamard: @hadamard, taps: @target_taps, slots: @slots)
       @suffix1 = Group.new(model, layers: [18, 19], initial_blocks: %i[b0 b6 b12],
-                           pass_slots: [[18, 19]], capacity: capacity, max_rows: batch)
+                           pass_slots: [[18, 19]], capacity: capacity, max_rows: batch, kv_type: @kv_type, hadamard: @hadamard, taps: @target_taps, slots: @slots)
       @suffix2 = Group.new(model, layers: [20, 21], initial_blocks: %i[b0 b6 b12 b18],
-                           pass_slots: [[20, 21]], capacity: capacity, max_rows: batch)
+                           pass_slots: [[20, 21]], capacity: capacity, max_rows: batch, kv_type: @kv_type, hadamard: @hadamard, taps: @target_taps, slots: @slots)
       @suffix3 = Group.new(model, layers: [22, 23], initial_blocks: %i[b0 b6 b12 b18],
-                           pass_slots: [[22, 23]], capacity: capacity, max_rows: batch)
+                           pass_slots: [[22, 23]], capacity: capacity, max_rows: batch, kv_type: @kv_type, hadamard: @hadamard, taps: @target_taps, slots: @slots)
       @head = Group.new(model, layers: [], initial_blocks: [], pass_slots: [[]], capacity: capacity,
-                        head: true, inputs: %i[hidden b0 b6 b12 b18])
+                        head: true, max_rows: batch, inputs: %i[hidden b0 b6 b12 b18], kv_type: @kv_type, hadamard: @hadamard, taps: @target_taps, slots: @slots)
       @groups = [@pre_a, @pre_b, @core_a1, @core_a2, @core_a3, @core_b1, @core_b2, @core_b3,
                  @suffix1, @suffix2, @suffix3, @head]
       wire_links
@@ -1085,10 +1244,14 @@ class Citri::Engine::Inkling2::RX7900XTX
       @groups.each(&:upload!)
       @groups.each(&:record!)
       @last_segments = {}
+      @tap_groups = {}
+      @groups.each { |g| g.instance_variable_get(:@tap_offsets).each_key { |v| @tap_groups[v] = g } }
+      @pending_verify = {}
       # The groups holding prompt-cache state (all but the head) and the global
       # attention slots, in slot order.
-      @state_groups = @groups.select { |g| g.state_ranges.any? }
-      @global_kv_slots = @state_groups.flat_map { |g| g.global_kv.keys.map { |slot| [g, slot] } }
+      @state_groups = @groups.select { |g| g.state_ranges(0).any? }
+      @verify_groups = @groups.select { |g| g.verify_ranges(0).any? }
+      @global_kv_slots = @state_groups.flat_map { |g| g.global_kv(0).keys.map { |slot| [g, slot] } }
       @global_kv_slots.sort_by! { |_, slot| slot }
     end
 
@@ -1137,48 +1300,87 @@ class Citri::Engine::Inkling2::RX7900XTX
 
     def bits(value) = Graph.bits(value)
 
-    def reset_state!
-      @groups.each(&:reset_state!)
+    # Hidden-input row of one token: text tokens are looked up in the CPU
+    # embedding table and normalized (token_embd_norm); negative IDs are image
+    # tokens whose rows come from the vision projector already in the residual
+    # width (not normalized again, as llama.cpp does for encoded image
+    # embeddings: "do not normalize raw embeddings input").
+    def input_hidden(token_id)
+      return @embedding.lookup(token_id) unless token_id.negative?
+      raise ArgumentError, 'image tokens need an image encoder' unless @images
+      @images.row(token_id)
+    end
+
+    def input_hidden_rows(ids) = ids.map { |id| input_hidden(id) }.join
+
+    def reset_state!(slot: nil)
+      @groups.each { |g| g.reset_state!(slot: slot) }
     end
 
     # Bytes of the state that a checkpoint saves: the sliding-window K/V rings
-    # (40 slots × 1024 positions × 4 KiB = 160 MiB) and the short-conv history
-    # of all 48 slots (3 slices of 6656 channels each).
-    def state_bytes = @state_groups.sum { |g| g.state_ranges.sum { |_, words| words * 4 } }
+    # (40 slots × 1024 positions × KVLayout.bytes_per_position; 160 MiB for
+    # F16, 90 MiB for Q8_0) and the short-conv history of all 48 slots
+    # (3 slices of 6656 channels each).
+    def state_bytes = @state_groups.sum { |g| g.state_ranges(0).sum { |_, words| words * 4 } }
 
-    # Copies the state to host staging and reads it back, one string per range.
-    def snapshot_state
-      Compute.check(Compute.run_chain(@state_groups.map(&:ctx), @state_groups.size, Compute::Mode::STATE_OUT))
-      @state_groups.flat_map(&:read_state)
+    # Copies the state of a resident conversation slot to host staging and
+    # reads it back, one string per range.
+    def snapshot_state(slot: 0)
+      Compute.check(Compute.run_chain(@state_groups.map(&:ctx), @state_groups.size,
+                                      Compute::Mode.state_out(slot: slot)))
+      @state_groups.flat_map { |g| g.read_state(slot) }
+    end
+
+    # Verification rollback only needs the short-conv state: the SWA/global
+    # K/V slots written by the verified block are position-indexed and get
+    # overwritten by the replay/next tokens before they are read again.
+    def snapshot_verify_state(slot: 0)
+      Compute.check(Compute.run_chain(@verify_groups.map(&:ctx), @verify_groups.size,
+                                      Compute::Mode.state_out(slot: slot, verify: true)))
+      @verify_groups.flat_map { |g| g.read_verify_state(slot) }
+    end
+
+    def restore_verify_state(parts, slot: 0)
+      index = 0
+      @verify_groups.each do |group|
+        count = group.verify_ranges(slot).size
+        group.write_verify_state(parts && parts[index, count], slot)
+        index += count
+      end
+      Compute.check(Compute.run_chain(@verify_groups.map(&:ctx), @verify_groups.size,
+                                      Compute::Mode.state_in(slot: slot, verify: true)))
     end
 
     # Writes the parts (nil: zeros) and copies them to the device.
-    def restore_state(parts)
+    def restore_state(parts, slot: 0)
       index = 0
       @state_groups.each do |group|
-        count = group.state_ranges.size
-        group.write_state(parts && parts[index, count])
+        count = group.state_ranges(slot).size
+        group.write_state(parts && parts[index, count], slot)
         index += count
       end
-      Compute.check(Compute.run_chain(@state_groups.map(&:ctx), @state_groups.size, Compute::Mode::STATE_IN))
+      Compute.check(Compute.run_chain(@state_groups.map(&:ctx), @state_groups.size,
+                                      Compute::Mode.state_in(slot: slot)))
     end
 
     # Bytes of the global-attention K/V that positions from...n occupy: one
-    # 4 KiB F16 row per token per global slot (8 slots = 32 KiB per token).
-    def kv_bytes(n) = @global_kv_slots.size * n * N_KV * 4
+    # KVLayout.bytes_per_position row per token per global slot (8 slots:
+    # 32 KiB/token for F16, 18432 B/token for Q8_0).
+    def kv_bytes(n) = @global_kv_slots.size * n * @kv_words * 4
 
     # Copies the global-attention K/V of positions from...n between the device
     # and kv: an array of strings (one per global slot, appended when reading)
     # or a session file, which holds each slot's whole prefix one after the
     # other. with stored_tokens, kv is written to the device.
-    def transfer_kv(n, kv, stored_tokens = nil, from: 0)
+    def transfer_kv(n, kv, stored_tokens = nil, from: 0, slot: 0)
       return if n <= from
       upload = !stored_tokens.nil?
       file = kv.is_a?(File)
-      stride = N_KV * 4
+      stride = @kv_words * 4
       count = n - from
-      @global_kv_slots.each_with_index do |(group, slot), i|
-        device = (group.kv_base(slot) + from * N_KV) * 4
+      @global_kv_slots.each_with_index do |(group, phys), i|
+        base = group.method(:kv_base).arity == 1 ? group.kv_base(phys) : group.kv_base(phys, slot)
+        device = (base + from * @kv_words) * 4
         scratch, words = group.kv_scratch
         if file
           Compute.transfer_kv(group.ctx, device, scratch * 4, words * 4, count * stride, kv.fileno,
@@ -1201,9 +1403,9 @@ class Citri::Engine::Inkling2::RX7900XTX
     end
 
     # Writes the inputs a group needs, runs its schedule and reads its output.
-    def run_group(group, pass, rows, values)
+    def run_group(group, pass, rows, values, slot: 0)
       group.write_inputs(values)
-      group.run(Compute::Mode.pass(pass, rows))
+      group.run(Compute::Mode.pass(pass, rows, slot: slot))
       group.read_output(rows)
     end
 
@@ -1219,18 +1421,18 @@ class Citri::Engine::Inkling2::RX7900XTX
     # logits cross the host boundary. The loop segments are read from the host
     # staging after the last submission (the loop groups keep one output slot
     # per pass). CITRON_NO_LINKS=1 keeps the per-group host path for A/B.
-    def decode_token(token_id, pos)
+    def decode_token(token_id, pos, slot: 0)
       raise ArgumentError, "position #{pos} exceeds KV capacity #{@capacity}" if pos >= @capacity && @capacity.positive?
-      return decode_token_host(token_id, pos) unless @decode_links
-      @pre_a.write_input(:hidden, @embedding.lookup(token_id))
+      return decode_token_host(token_id, pos, slot: slot) unless @decode_links
+      @pre_a.write_input(:hidden, input_hidden(token_id))
       write_positions(1, pos)
-      Compute.check(Compute.run_chain([@pre_a, @pre_b].map(&:ctx), 2, Compute::Mode.pass(0, 1)))
+      Compute.check(Compute.run_chain([@pre_a, @pre_b].map(&:ctx), 2, Compute::Mode.pass(0, 1, slot: slot)))
       core = [@core_a1, @core_a2, @core_a3, @core_b1, @core_b2, @core_b3]
       3.times do |pass|
-        Compute.check(Compute.run_chain(core.map(&:ctx), core.size, Compute::Mode.pass(pass, 1)))
+        Compute.check(Compute.run_chain(core.map(&:ctx), core.size, Compute::Mode.pass(pass, 1, slot: slot)))
       end
       tail = [@suffix1, @suffix2, @suffix3, @head]
-      Compute.check(Compute.run_chain(tail.map(&:ctx), tail.size, Compute::Mode.pass(0, 1)))
+      Compute.check(Compute.run_chain(tail.map(&:ctx), tail.size, Compute::Mode.pass(0, 1, slot: slot)))
       @last_segments = {
         prelude: @pre_b.read_output, pass0_a: @core_a3.read_output(1, pass: 0),
         pass0_b: @core_b3.read_output(1, pass: 0), pass1_a: @core_a3.read_output(1, pass: 1),
@@ -1243,11 +1445,11 @@ class Citri::Engine::Inkling2::RX7900XTX
 
     # Host-driven decode (CITRON_NO_LINKS=1): one submission per group, inputs
     # written and outputs read back per group.
-    def decode_token_host(token_id, pos)
-      hidden = @embedding.lookup(token_id)
+    def decode_token_host(token_id, pos, slot: 0)
+      hidden = input_hidden(token_id)
       write_positions(1, pos)
-      h4 = run_group(@pre_a, 0, 1, hidden: hidden)
-      h0 = run_group(@pre_b, 0, 1, hidden: h4, b0: hidden)
+      h4 = run_group(@pre_a, 0, 1, hidden: hidden, slot: slot)
+      h0 = run_group(@pre_b, 0, 1, hidden: h4, b0: hidden, slot: slot)
       segments = {prelude: h0}
 
       passes = []
@@ -1255,12 +1457,12 @@ class Citri::Engine::Inkling2::RX7900XTX
       prev_out = nil
       3.times do |pass|
         loop_in = pass.positive? ? {bank: prev_b12, passout: prev_out} : {}
-        h8 = run_group(@core_a1, pass, 1, {hidden: h0, b0: hidden}.merge(loop_in))
-        h10 = run_group(@core_a2, pass, 1, {hidden: h8, b0: hidden, b6: h0}.merge(loop_in))
-        h11 = run_group(@core_a3, pass, 1, {hidden: h10, b0: hidden, b6: h0}.merge(loop_in))
-        h14 = run_group(@core_b1, pass, 1, {hidden: h11, b0: hidden, b6: h0}.merge(loop_in))
-        h16 = run_group(@core_b2, pass, 1, {hidden: h14, b0: hidden, b6: h0, b12: h11}.merge(loop_in))
-        h17 = run_group(@core_b3, pass, 1, {hidden: h16, b0: hidden, b6: h0, b12: h11}.merge(loop_in))
+        h8 = run_group(@core_a1, pass, 1, {hidden: h0, b0: hidden}.merge(loop_in), slot: slot)
+        h10 = run_group(@core_a2, pass, 1, {hidden: h8, b0: hidden, b6: h0}.merge(loop_in), slot: slot)
+        h11 = run_group(@core_a3, pass, 1, {hidden: h10, b0: hidden, b6: h0}.merge(loop_in), slot: slot)
+        h14 = run_group(@core_b1, pass, 1, {hidden: h11, b0: hidden, b6: h0}.merge(loop_in), slot: slot)
+        h16 = run_group(@core_b2, pass, 1, {hidden: h14, b0: hidden, b6: h0, b12: h11}.merge(loop_in), slot: slot)
+        h17 = run_group(@core_b3, pass, 1, {hidden: h16, b0: hidden, b6: h0, b12: h11}.merge(loop_in), slot: slot)
         segments[:"pass#{pass}_a"] = h11
         segments[:"pass#{pass}_b"] = h17
         passes << [h11, h17]
@@ -1269,10 +1471,10 @@ class Citri::Engine::Inkling2::RX7900XTX
       end
 
       b12_final, b18 = passes.last
-      h19 = run_group(@suffix1, 0, 1, hidden: b18, b0: hidden, b6: h0, b12: b12_final)
-      h21 = run_group(@suffix2, 0, 1, hidden: h19, b0: hidden, b6: h0, b12: b12_final, b18: b18)
-      h23 = run_group(@suffix3, 0, 1, hidden: h21, b0: hidden, b6: h0, b12: b12_final, b18: b18)
-      logits = run_group(@head, 0, 1, hidden: h23, b0: hidden, b6: h0, b12: b12_final, b18: b18)
+      h19 = run_group(@suffix1, 0, 1, hidden: b18, b0: hidden, b6: h0, b12: b12_final, slot: slot)
+      h21 = run_group(@suffix2, 0, 1, hidden: h19, b0: hidden, b6: h0, b12: b12_final, b18: b18, slot: slot)
+      h23 = run_group(@suffix3, 0, 1, hidden: h21, b0: hidden, b6: h0, b12: b12_final, b18: b18, slot: slot)
+      logits = run_group(@head, 0, 1, hidden: h23, b0: hidden, b6: h0, b12: b12_final, b18: b18, slot: slot)
       segments[:suffix1] = h19
       segments[:suffix2] = h21
       segments[:final_hidden] = h23
@@ -1283,7 +1485,7 @@ class Citri::Engine::Inkling2::RX7900XTX
     # Feeds tokens through the graph without their logits, in power-of-two
     # batches up to @batch (single leftover tokens take the decode schedule).
     # Yields [first position, rows] for each batch.
-    def prefill(ids, pos)
+    def prefill(ids, pos, slot: 0)
       raise ArgumentError, "prompt exceeds context" if pos + ids.size > @capacity && @capacity.positive?
       index = 0
       while index < ids.size
@@ -1291,9 +1493,9 @@ class Citri::Engine::Inkling2::RX7900XTX
         width = remaining < @batch ? remaining : @batch
         width = 1 << (width.bit_length - 1)
         if width == 1
-          decode_token(ids[index], pos + index)
+          decode_token(ids[index], pos + index, slot: slot)
         else
-          run_batch(ids[index, width], pos + index, width)
+          run_batch(ids[index, width], pos + index, width, slot: slot)
         end
         yield(pos + index, width) if block_given?
         index += width
@@ -1304,18 +1506,81 @@ class Citri::Engine::Inkling2::RX7900XTX
     # One batched prefill step of a power-of-two width: one submission for the
     # prelude and each chain (the groups' links copy the hidden states, blocks
     # and loop feedback on the device), nothing read back to the host.
-    def run_batch(ids, pos, width)
-      emb = ids.map { |id| @embedding.lookup(id) }.join
+    def run_batch(ids, pos, width, slot: 0)
+      emb = input_hidden_rows(ids)
       write_positions(width, pos)
       @pre_a.write_input(:hidden, emb)
       core = [@core_a1, @core_a2, @core_a3, @core_b1, @core_b2, @core_b3]
       suffix = [@suffix1, @suffix2, @suffix3]
-      Compute.check(Compute.run_chain([@pre_a, @pre_b].map(&:ctx), 2, Compute::Mode.pass(0, width)))
+      suffix << @head if @target_taps.include?(48)
+      Compute.check(Compute.run_chain([@pre_a, @pre_b].map(&:ctx), 2, Compute::Mode.pass(0, width, slot: slot)))
       3.times do |pass|
-        Compute.check(Compute.run_chain(core.map(&:ctx), core.size, Compute::Mode.pass(pass, width)))
+        Compute.check(Compute.run_chain(core.map(&:ctx), core.size, Compute::Mode.pass(pass, width, slot: slot)))
       end
-      Compute.check(Compute.run_chain(suffix.map(&:ctx), suffix.size, Compute::Mode.pass(0, width)))
+      Compute.check(Compute.run_chain(suffix.map(&:ctx), suffix.size, Compute::Mode.pass(0, width, slot: slot)))
       nil
+    end
+
+    # Reads the captured target features of the last run (rows positions) for
+    # every requested target_layer_id visit.
+    def read_taps(rows = 1)
+      @tap_groups.each_with_object({}) do |(visit, group), out|
+        off = group.instance_variable_get(:@tap_offsets).fetch(visit)
+        out[visit] = Compute.read(group.ctx, off, rows * EMBED * 4)
+      end
+    end
+
+    def taps_enabled? = !@target_taps.empty?
+    def target_taps = @target_taps
+
+    # Verification of a block of 2/4/8 ids in one batched target schedule;
+    # returns one F32 logits string per input row (distribution after that
+    # input). The pre-verify state is kept so commit_tokens can roll back a
+    # rejected suffix.
+    def verify_tokens(ids, pos, argmax: false, slot: 0)
+      raise 'pending verification' if @pending_verify[slot]
+      width = ids.size
+      raise ArgumentError, "verification width must be 2, 4 or 8, not #{width}" unless [2, 4, 8].include?(width)
+      raise ArgumentError, "verification width #{width} exceeds prefill batch #{@batch}" if width > @batch
+      raise ArgumentError, "verification exceeds context" if pos + width > @capacity && @capacity.positive?
+      snapshot = snapshot_verify_state(slot: slot)
+      rows = run_verify_batch(ids, pos, width, argmax: argmax, slot: slot)
+      @pending_verify[slot] = {ids: ids.dup, pos: pos, snapshot: snapshot}
+      rows
+    end
+
+    def verify_tokens_argmax(ids, pos, slot: 0)
+      verify_tokens(ids, pos, argmax: true, slot: slot)
+    end
+
+    def commit_tokens(count, slot: 0)
+      pending = @pending_verify[slot] || raise(ArgumentError, 'no pending verification')
+      unless count.is_a?(Integer) && count.between?(0, pending[:ids].size)
+        raise ArgumentError, "invalid accepted count #{count.inspect}"
+      end
+      if count < pending[:ids].size
+        restore_verify_state(pending[:snapshot], slot: slot)
+        count.times { |i| decode_token(pending[:ids][i], pending[:pos] + i, slot: slot) }
+      end
+      @pending_verify.delete(slot)
+      count
+    end
+
+    def run_verify_batch(ids, pos, width, argmax: false, slot: 0)
+      emb = input_hidden_rows(ids)
+      write_positions(width, pos)
+      @pre_a.write_input(:hidden, emb)
+      core = [@core_a1, @core_a2, @core_a3, @core_b1, @core_b2, @core_b3]
+      tail = [@suffix1, @suffix2, @suffix3, @head]
+      Compute.check(Compute.run_chain([@pre_a, @pre_b].map(&:ctx), 2, Compute::Mode.pass(0, width, slot: slot)))
+      3.times do |pass|
+        Compute.check(Compute.run_chain(core.map(&:ctx), core.size, Compute::Mode.pass(pass, width, slot: slot)))
+      end
+      Compute.check(Compute.run_chain(tail.map(&:ctx), tail.size, Compute::Mode.pass(0, width, slot: slot)))
+      return @head.read_argmax(width) if argmax
+      raw = @head.read_output(width)
+      row_bytes = @model.vocab_size_unpadded * 4
+      Array.new(width) { |i| raw.byteslice(i * row_bytes, row_bytes) }
     end
 
     def close

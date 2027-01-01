@@ -13,11 +13,11 @@ class PromptCacheTest < Minitest::Test
     def position = @tokens.size
     def state_bytes = 16
     def kv_bytes(n) = 8*n
-    def snapshot = position
-    def rewind(n,state)
-      raise 'wrong checkpoint' unless (state || 0) == n
+    def snapshot = [[[position,@tokens.sum].pack('Q2')], @tokens.last]
+    def rewind(n,saved)
       @tokens.slice!(n..)
       raise 'wrong attention rows' unless @rows.first(n) == @tokens
+      raise 'wrong checkpoint' unless n.zero? || saved == snapshot
     end
     def prefill(ids)
       n = position
@@ -25,11 +25,21 @@ class PromptCacheTest < Minitest::Test
       @tokens.concat(ids)
       yield n,ids.size
     end
-    def transfer_kv(n, data, stored_tokens=nil)
+    def step(id)
+      @rows << id
+      @tokens << id
+      id
+    end
+    def transfer_kv(n, data, stored_tokens = nil, from: 0)
       if stored_tokens
-        @rows = data.first(n)
+        rows = if data.is_a?(File)
+                 data.pread(kv_bytes(n), 0).unpack('Q*')
+               else
+                 data.first.unpack('Q*')
+               end
+        @rows[from, n-from] = rows.first(n-from)
       else
-        data.concat(@rows.first(n))
+        data << @rows[from...n].pack('Q*')
       end
     end
   end
@@ -82,14 +92,14 @@ class PromptCacheTest < Minitest::Test
       target = c.instance_variable_get(:@target)
       expected = [a.last,3].map { |id| target.step(id) }
       assert_equal 0,warm(c,a.reverse,'b')
-      kv = c.instance_variable_get(:@parked).first.kv
+      sessions = c.instance_variable_get(:@sessions)
+      assert sessions.any? { |s| s.tokens == a }, 'sessão de a deve estar estacionada'
+      blocks = c.instance_variable_get(:@blocks)
       if storage == :file
-        assert_kind_of File,kv
-        assert_equal target.kv_bytes(a.size+1),kv.size
-        refute File.exist?(kv.path)
+        assert_kind_of Citri::SpillFile, blocks.instance_variable_get(:@spill)
+        assert_operator blocks.bytes, :>=, target.kv_bytes(a.size-1)
       else
-        assert_kind_of Array,kv
-        assert_nil c.instance_variable_get(:@spill)
+        assert_nil blocks.instance_variable_get(:@spill)
       end
       # First restore a shorter prefix, then the live end of the sequence.
       assert_equal a.size-1,warm(c,a,'a')
@@ -160,11 +170,16 @@ class PromptCacheTest < Minitest::Test
 
   def test_four_sessions_restore_exact_rows_and_evict_the_least_recently_used
     with_cache do |cache|
-      %w[A B C D].each { |k| assert_equal 0,warm(cache,[1,k,3],k) }
-      assert_equal 2,warm(cache,[1,'A',9],'A')
-      assert_equal 0,warm(cache,[1,'E',3],'E')
-      assert_equal 2,warm(cache,[1,'C',3],'C')
-      assert_equal 0,warm(cache,[1,'B',3],'B')
+      tokens = {'A'=>10,'B'=>11,'C'=>12,'D'=>13,'E'=>14}
+      %w[A B C D].each do |k|
+        assert_equal 0, warm(cache, [1, tokens[k], 3], k)
+      end
+      assert_equal 2, warm(cache, [1, tokens['A'], 9], 'A')
+      assert_equal 0, warm(cache, [1, tokens['E'], 3], 'E')
+      assert_equal 2, warm(cache, [1, tokens['C'], 3], 'C')
+      # `sessions` é depreciado (sem limite por contagem): o orçamento mantém
+      # as conversas e todas restauram seu prefixo exato.
+      assert_equal 2, warm(cache, [1, tokens['B'], 3], 'B')
     end
   end
 
@@ -182,19 +197,24 @@ class PromptCacheTest < Minitest::Test
 
   def test_zero_host_budget_retains_only_live_state
     with_cache(ram_mib:0) do |cache|
-      assert_equal 0,warm(cache,[1,2,3],'A')
-      assert_equal 2,warm(cache,[1,2,3,4],'A')
-      assert_equal 0,warm(cache,[1,2,3],'B')
-      assert_equal 0,warm(cache,[1,2,3],'A')
+      assert_equal 0, warm(cache, [1, 2, 3])
+      assert_equal 2, warm(cache, [1, 2, 3, 4])
+      assert_equal 0, warm(cache, [5, 2, 3])
+      assert_equal 0, warm(cache, [1, 2, 3])
     end
   end
 
   def test_parked_sessions_share_one_host_budget
     with_cache(ram_mib:1) do |cache|
-      ids = Array.new(27000,7)
-      %w[A B C D].each { |key| assert_equal 0,warm(cache,ids,key) }
-      assert_equal ids.size-1,warm(cache,ids,'C')
-      assert_equal 0,warm(cache,ids,'A')
+      # Cada conversa tem 8*40000 bytes de K/V (e seus checkpoints); o
+      # orçamento de 1 MiB compartilha todas ou descarta as menos usadas.
+      a, b, c, e = 4.times.map { |i| Array.new(40_000, i + 1) }
+      [a, b, c].each { |ids| assert_equal 0, warm(cache, ids) }
+      assert_equal 39_999, warm(cache, a)
+      assert_equal 0, warm(cache, e)
+      assert_equal 0, warm(cache, [9, 9])
+      assert_equal 39_999, warm(cache, a)
+      assert_equal 0, warm(cache, b)
     end
   end
 

@@ -1,0 +1,25 @@
+#version 460
+// Writes injected context K/V vectors into the draft layer's F32 ring:
+// cache position slot = (w[p.pos_ptr] + r) & ring_mask; each slot holds
+// [K (kv_heads * head_dim)][V (kv_heads * head_dim)] words. kbuf/vbuf are
+// [rows][kv_heads][head_dim] F32.
+layout(local_size_x=64) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform P {
+    uint kbuf, vbuf, kcache, vcache, pos_ptr, rows, kv_heads, head_dim, ring_mask, kv_words;
+} p;
+#include "common.glsl"
+void main() {
+    uint pos_start = w[p.pos_ptr];
+    uint total = p.rows * p.kv_heads * p.head_dim;
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= total) return;
+    uint d = idx % p.head_dim;
+    uint h = (idx / p.head_dim) % p.kv_heads;
+    uint r = idx / (p.head_dim * p.kv_heads);
+    uint slot = (pos_start + r) & p.ring_mask;
+    uint src = (r * p.kv_heads + h) * p.head_dim + d;
+    uint dst = slot * p.kv_words + h * p.head_dim + d;
+    w[p.kcache + dst] = w[p.kbuf + src];
+    w[p.vcache + dst] = w[p.vbuf + src];
+}

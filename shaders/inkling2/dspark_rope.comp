@@ -1,0 +1,45 @@
+#version 460
+// RoPE (normal/non-mrope) on heads laid out as [rows][n_heads][head_dim].
+// The first n_rot dims rotate in half-split pairs (x[i], x[i + n_rot/2]) as
+// in llama.cpp/ggml's GGML_ROPE_TYPE_NORMAL. pos = w[p.pos_ptr] + row.
+layout(local_size_x=64) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform P {
+    uint x, outv, rows, n_heads, head_dim, n_rot, pos_ptr, freq_bits;
+} p;
+#include "common.glsl"
+void main() {
+    uint gh = gl_WorkGroupID.x;
+    uint row = gh / p.n_heads;
+    uint head = gh % p.n_heads;
+    if (row >= p.rows) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = p.x + (row * p.n_heads + head) * p.head_dim;
+    uint obase = p.outv + (row * p.n_heads + head) * p.head_dim;
+    float pos = float(w[p.pos_ptr] + row);
+    float freq_base = uintBitsToFloat(p.freq_bits);
+    uint half_rot = p.n_rot / 2u;
+    for (uint d = tid; d < p.head_dim; d += 64u) {
+        float v;
+        if (p.n_rot > 0u && d < p.n_rot) {
+            float angle;
+            uint i;
+            if (d < half_rot) {
+                i = d;
+                angle = pos * pow(freq_base, -2.0 * float(i) / float(p.n_rot));
+                float x0 = f32_at(base + i);
+                float x1 = f32_at(base + i + half_rot);
+                v = x0 * cos(angle) - x1 * sin(angle);
+            } else {
+                i = d - half_rot;
+                angle = pos * pow(freq_base, -2.0 * float(i) / float(p.n_rot));
+                float x0 = f32_at(base + i);
+                float x1 = f32_at(base + i + half_rot);
+                v = x0 * sin(angle) + x1 * cos(angle);
+            }
+        } else {
+            v = f32_at(base + d);
+        }
+        w[obase + d] = floatBitsToUint(v);
+    }
+}

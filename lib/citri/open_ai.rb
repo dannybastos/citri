@@ -34,10 +34,11 @@ module Citri
     # A completion request after the checks common to every engine. sampling
     # holds the request's sampling fields as symbols. cache_key is deprecated:
     # the prompt cache goes by the prompt alone.
-    Request = Struct.new(:chat, :data, :sampling, :seed, :stops, :reuse, :cache_key, keyword_init: true)
+    Request = Struct.new(:chat, :data, :sampling, :seed, :stops, :reuse, :cache_key, :slot, keyword_init: true)
 
     class Timings
       attr_reader :predicted_n, :processed, :cache_n
+      attr_accessor :slot
       # Called with llama.cpp's prompt_progress fields during prefill.
       attr_accessor :on_progress
 
@@ -103,7 +104,9 @@ module Citri
          predicted_n: @predicted_n, predicted_ms: decode_ms,
          predicted_per_token_ms: steps.positive? ? decode_ms / steps : 0.0,
          predicted_per_second: decode_ms.positive? ? 1000 * steps / decode_ms : 0.0}
-          .merge(@draft_n&.positive? ? {draft_n: @draft_n, draft_n_accepted: @draft_n_accepted} : {})
+          .merge(@draft_n&.positive? ? {draft_n: @draft_n, draft_n_accepted: @draft_n_accepted,
+                                        draft_n_rejected: @draft_n - @draft_n_accepted,
+                                        draft_acceptance_rate: @draft_n_accepted.to_f / @draft_n} : {})
       end
 
       private def clock = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond)
@@ -214,30 +217,55 @@ module Citri
     LIVE = Mutex.new
     private_constant :LIVE
 
-    # The running request's live counters for /slots. One at a time: the
-    # engines here run parallel 1; more parallelism would need per-slot state.
+    # The running requests' live counters for /slots, by request id.
     def register_live(timings, id, prompt)
-      LIVE.synchronize { @live = {timings: timings, id: id, prompt: prompt} }
+      LIVE.synchronize { (@lives ||= {})[id] = {timings: timings, id: id, prompt: prompt} }
     end
 
     def clear_live(id)
-      LIVE.synchronize { @live = nil if @live && @live[:id] == id }
+      LIVE.synchronize { @lives&.delete(id) }
     end
 
-    # The one slot, for saving, whatever parallel is. While a request runs,
-    # its live counters join it under llama-server's field names, so a monitor
-    # can poll tokens/s from /slots alone.
-    def slots
-      slot = {id: 0, is_processing: running.busy?, n_ctx: context_size}
-      live = LIVE.synchronize { @live }
-      if live
-        t = live[:timings]
-        slot.merge!(n_prompt_tokens: live[:prompt],
-                    n_prompt_tokens_processed: t.processed,
-                    n_prompt_tokens_cache: t.cache_n || 0,
-                    next_token: [{n_decoded: t.predicted_n}])
+    # Number of slots exposed by the engine/cache (1 without multi-slot).
+    def slot_count
+      cache = prompt_cache if respond_to?(:prompt_cache)
+      cache.respond_to?(:resident_sessions) ? cache.resident_sessions : 1
+    end
+
+    # Reserves an explicit slot from the API for a request; clear error if it
+    # is already serving another request.
+    def acquire_slot(slot)
+      LIVE.synchronize do
+        @busy_slots ||= []
+        raise ArgumentError, "slot #{slot} is busy" if @busy_slots.include?(slot)
+        @busy_slots << slot
       end
-      [slot]
+    end
+
+    def release_slot(slot)
+      LIVE.synchronize { @busy_slots&.delete(slot) }
+    end
+
+    # One entry per resident slot. While a request runs, its live counters
+    # join its slot under llama-server's field names, so a monitor can poll
+    # tokens/s from /slots alone.
+    def slots
+      count = slot_count
+      lives, busy = LIVE.synchronize { [(@lives || {}).values, (@busy_slots || []).dup] }
+      (0...count).map do |id|
+        mine = lives.select { |live| live[:timings].respond_to?(:slot) && live[:timings].slot == id }
+        live = mine.last || (count == 1 ? lives.last : nil)
+        processing = busy.include?(id) || !mine.empty? || (count == 1 && running.busy?)
+        slot = {id: id, is_processing: processing, n_ctx: context_size}
+        if live
+          t = live[:timings]
+          slot.merge!(n_prompt_tokens: live[:prompt],
+                      n_prompt_tokens_processed: t.processed,
+                      n_prompt_tokens_cache: t.cache_n || 0,
+                      next_token: [{n_decoded: t.predicted_n}])
+        end
+        slot
+      end
     end
 
     # llama-server's slot actions: save writes the live session to a file of
@@ -250,7 +278,9 @@ module Citri
       end
       cache = prompt_cache if respond_to?(:prompt_cache)
       return openai_error(501, 'This engine cannot save sessions') unless cache.respond_to?(:fingerprint)
-      return openai_error(400, 'Invalid slot ID') unless id == '0'
+      return openai_error(400, 'Invalid slot ID') unless id.match?(/\A(?:0|[1-9][0-9]*)\z/)
+      slot_id = id.to_i
+      return openai_error(400, 'Invalid slot ID') unless slot_id < slot_count
       action = URI.decode_www_form(env['QUERY_STRING'].to_s).to_h['action']
       return openai_error(400, 'Invalid action') unless %w[save restore].include?(action)
       data = JSON.parse(env['rack.input'].read.to_s)
@@ -258,18 +288,28 @@ module Citri
       return openai_error(400, 'Invalid filename') unless OpenAI.valid_filename?(filename)
       path = File.join(slot_save_path, filename)
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond)
+      pause = action == 'save' ? :save_session : :restore_session
+      with_slot = slot_count > 1 || slot_id != 0
       tokens, bytes = running.synchronize(running.places) do
-        action == 'save' ? cache.save_session(path) : cache.restore_session(path)
+        if with_slot && slot_parameter?(cache, pause)
+          action == 'save' ? cache.save_session(path, slot: slot_id) : cache.restore_session(path, slot: slot_id)
+        else
+          action == 'save' ? cache.save_session(path) : cache.restore_session(path)
+        end
       end
       ms = Process.clock_gettime(Process::CLOCK_MONOTONIC, :float_millisecond) - started
       result = if action == 'save'
-                 {id_slot: 0, filename: filename, n_saved: tokens, n_written: bytes, timings: {save_ms: ms}}
+                 {id_slot: slot_id, filename: filename, n_saved: tokens, n_written: bytes, timings: {save_ms: ms}}
                else
-                 {id_slot: 0, filename: filename, n_restored: tokens, n_read: bytes, timings: {restore_ms: ms}}
+                 {id_slot: slot_id, filename: filename, n_restored: tokens, n_read: bytes, timings: {restore_ms: ms}}
                end
       [200, {'content-type' => 'application/json'}, [JSON.generate(result)]]
     rescue ArgumentError, SystemCallError => e
       openai_error(400, "Unable to #{action} slot: #{e.message}")
+    end
+
+    def slot_parameter?(cache, name)
+      cache.method(name).parameters.any? { |type, key| key == :slot || type == :keyrest }
     end
 
     def openai_error(status, message, code = nil)
@@ -309,9 +349,19 @@ module Citri
       raise ArgumentError, 'prompt_cache_key must be a string' unless cache_key.nil? || cache_key.is_a?(String)
       reuse = data.fetch('cache_prompt',true)
       raise ArgumentError, 'cache_prompt must be boolean' unless [true,false].include?(reuse)
-      request = Request.new(chat: chat, data: data, sampling: options, seed: seed, stops: stops, reuse: reuse, cache_key: cache_key)
-
-      prepared = prepare(request)
+      slot = data.key?('slot') ? data['slot'] : data['id_slot']
+      unless slot.nil?
+        raise ArgumentError, 'slot must be an integer' unless slot.is_a?(Integer)
+        unless slot.between?(0, slot_count - 1)
+          raise ArgumentError, "invalid slot ID: #{slot} (valid: 0...#{slot_count - 1})"
+        end
+      end
+      slot_reserved = !slot.nil?
+      acquire_slot(slot) if slot_reserved
+      begin
+        request = Request.new(chat: chat, data: data, sampling: options, seed: seed, stops: stops, reuse: reuse,
+                              cache_key: cache_key, slot: slot)
+        prepared = prepare(request)
       prompt_tokens = prepared.prompt_tokens
       room = context_size - prompt_tokens
       raise ArgumentError, "prompt has #{prompt_tokens} tokens with a context size of #{context_size}" unless room.positive?
@@ -363,13 +413,27 @@ module Citri
           raise
         ensure
           clear_live(id)
+          release_slot(slot) if slot_reserved
           notify(:finish, id: id, finish: finish, usage: usage, timings: (timings.to_h rescue nil), error: error) if @observers
         end
       end
       if stream
-        stream_response(base, chat, stream_options['include_usage'], live_timings && timings, generate, timings, progress)
+        status, headers, inner = stream_response(base, chat, stream_options['include_usage'], live_timings && timings,
+                                                 generate, timings, progress)
+        wrapped = proc do |stream_io|
+          begin
+            inner.call(stream_io)
+          ensure
+            release_slot(slot) if slot_reserved
+          end
+        end
+        [status, headers, wrapped]
       else
         complete_response(base, chat, generate)
+      end
+      rescue Exception
+        release_slot(slot) if slot_reserved
+        raise
       end
     end
 

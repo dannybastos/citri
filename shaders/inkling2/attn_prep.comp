@@ -2,7 +2,7 @@
 #extension GL_KHR_shader_subgroup_clustered : require
 // Attention head preparation in one dispatch: one workgroup per (token row,
 // task) with 64 tasks per row — 24 query L2 clips, 8 key L2 clips, 8 value
-// RMSNorms, 24 relative L2 clips — plus the F16 K/V ring store of the key and
+// RMSNorms, 24 relative L2 clips — plus the K/V ring store of the key and
 // value tasks (the old l2clip x3 + rmsnorm + kv_store dispatches).
 // 256 threads per workgroup: the value task reproduces rmsnorm's 256-thread
 // subgroup-clustered reduction and the clip tasks reproduce l2clip's 64-thread
@@ -17,14 +17,79 @@ layout(push_constant) uniform P {
     uint kv_base, pos, qk_thr, rel_thr, tau_off, eps_bits;
 } p;
 #include "common.glsl"
-const uint N_HEAD = 24u, N_HEAD_KV = 8u, HEAD_DIM = 128u, N_REL = 16u, N_KV = 1024u;
+const uint N_HEAD = 24u, N_HEAD_KV = 8u, HEAD_DIM = 128u, N_REL = 16u;
 const uint RING = 1024u, TASKS = 64u;
+// KV layout selected at compile time (see kv_layout.rb):
+//   F16:  K 512 words + V 512 words per slot/position, 64 words per head;
+//   Q8_0: K 288 words + V 288 words per slot/position, 36 words per head
+//         (4 blocks of 32 elements, each 9 words = half d + 32 int8 + 2 B pad).
+#ifdef KV_Q8_0
+const uint KV_WORDS = 576u, KV_K_WORDS = 288u, KV_HEAD_WORDS = 36u;
+#else
+const uint KV_WORDS = 1024u, KV_K_WORDS = 512u, KV_HEAD_WORDS = 64u;
+#endif
 shared float red[64];
 shared float red8[8];
+shared float sh_kv[128];
+
+#ifdef KV_Q8_0
+uint q8_byte(float v, float id) {
+    int q = int(round(clamp(v * id, -127.0, 127.0)));
+    return uint(q) & 255u;
+}
+
+// Quantizes the 128 values of shared sh_kv into four aligned Q8_0 blocks at
+// base_word (words 0..35 of one K or V head). One thread per block, so the
+// 9-word-aligned blocks never share a word and need no atomics.
+void store_q8_head(uint base_word) {
+    uint tid = gl_LocalInvocationID.x;
+    if (tid >= 4u) return;
+    uint blk = tid;
+    float amax = 0.0;
+    for (uint i = 0u; i < 32u; ++i) amax = max(amax, abs(sh_kv[blk * 32u + i]));
+    float d = amax / 127.0;
+    float id = amax > 0.0 ? 127.0 / amax : 0.0;
+    uint bw = base_word + blk * 9u;
+    w[bw] = (packHalf2x16(vec2(d, 0.0)) & 0xffffu) |
+            (q8_byte(sh_kv[blk * 32u], id) << 16u) |
+            (q8_byte(sh_kv[blk * 32u + 1u], id) << 24u);
+    for (uint k = 1u; k <= 8u; ++k) {
+        uint word = 0u;
+        for (uint i = 0u; i < 4u; ++i) {
+            uint qi = 4u * k - 2u + i;
+            if (qi < 32u) word |= q8_byte(sh_kv[blk * 32u + qi], id) << (8u * i);
+        }
+        w[bw + k] = word;
+    }
+}
+#endif
+
+#ifdef HADAMARD
+// Rotação Hadamard normalizada (H_128 / sqrt(128)) da cabeça em sh_kv[0..127]:
+// 7 estágios borboleta com 64 pares por estágio (tid 0..63); chamada por todos
+// os threads do workgroup (barreiras uniformes). Aplicada apenas a Q/K das
+// camadas globais (tau_off != 0), conforme kv_layout.rb (HADAMARD).
+void wht128() {
+    uint tid = gl_LocalInvocationID.x;
+    for (uint s = 1u; s < 128u; s <<= 1u) {
+        if (tid < 64u) {
+            uint low = tid & (s - 1u);
+            uint k = ((tid & ~(s - 1u)) << 1u) | low;
+            float a = sh_kv[k];
+            float b = sh_kv[k + s];
+            sh_kv[k] = a + b;
+            sh_kv[k + s] = a - b;
+        }
+        barrier();
+    }
+    if (tid < 128u) sh_kv[tid] *= 0.08838834764831845;
+    barrier();
+}
+#endif
 
 // L2 clip of one row (l2clip.comp's arithmetic: sum of squares over the
 // scaled values on threads 0..63, 6-step tree, then the scaled output).
-void clip_task(uint x, uint outv, uint scale, uint n, uint row_idx, uint wrows, uint tau_off, uint thr_bits) {
+void clip_task(uint x, uint outv, uint scale, uint n, uint row_idx, uint wrows, uint tau_off, uint thr_bits, uint rotate) {
     uint tid = gl_LocalInvocationID.x;
     uint base = x + row_idx * n;
     uint srow = row_idx % wrows;
@@ -47,6 +112,19 @@ void clip_task(uint x, uint outv, uint scale, uint n, uint row_idx, uint wrows, 
     float factor = norm > threshold ? threshold / norm : 1.0;
     float tauv = tau_off != 0u ? f32_at(tau_off + row_idx / wrows) : 1.0;
     uint obase = outv + row_idx * n;
+#ifdef HADAMARD
+    if (rotate != 0u) {
+        if (tid < n) {
+            float v = f32_at(base + tid);
+            if (scale != 0u) v *= f32_at(scale + srow * n + tid);
+            sh_kv[tid] = v * factor * tauv;
+        }
+        barrier();
+        wht128();
+        if (tid < n) w[obase + tid] = floatBitsToUint(sh_kv[tid]);
+        return;
+    }
+#endif
     if (tid < 64u) {
         for (uint j = tid; j < n; j += 64u) {
             float v = f32_at(base + j);
@@ -58,7 +136,7 @@ void clip_task(uint x, uint outv, uint scale, uint n, uint row_idx, uint wrows, 
 
 // Key L2 clip (no scale, no tau) plus the packed F16 ring write: one thread
 // per pair of channels.
-void key_task(uint x, uint outv, uint n, uint row_idx, uint ring_word, uint thr_bits) {
+void key_task(uint x, uint outv, uint n, uint row_idx, uint ring_word, uint thr_bits, uint rotate) {
     uint tid = gl_LocalInvocationID.x;
     uint base = x + row_idx * n;
     float ss = 0.0;
@@ -78,6 +156,26 @@ void key_task(uint x, uint outv, uint n, uint row_idx, uint ring_word, uint thr_
     float norm = sqrt(red[0]);
     float factor = norm > threshold ? threshold / norm : 1.0;
     uint obase = outv + row_idx * n;
+#ifdef KV_Q8_0
+    if (tid < n) sh_kv[tid] = f32_at(base + tid) * factor;
+    barrier();
+#ifdef HADAMARD
+    if (rotate != 0u) wht128();
+#endif
+    if (tid < n) w[obase + tid] = floatBitsToUint(sh_kv[tid]);
+    store_q8_head(ring_word);
+#else
+#ifdef HADAMARD
+    if (rotate != 0u) {
+        if (tid < n) sh_kv[tid] = f32_at(base + tid) * factor;
+        barrier();
+        wht128();
+        if (tid < n) w[obase + tid] = floatBitsToUint(sh_kv[tid]);
+        if (tid < n / 2u)
+            w[ring_word + tid] = packHalf2x16(vec2(sh_kv[2u * tid], sh_kv[2u * tid + 1u]));
+        return;
+    }
+#endif
     if (tid < n / 2u) {
         uint d = 2u * tid;
         float v0 = f32_at(base + d) * factor;
@@ -86,6 +184,7 @@ void key_task(uint x, uint outv, uint n, uint row_idx, uint ring_word, uint thr_
         w[obase + d + 1u] = floatBitsToUint(v1);
         w[ring_word + tid] = packHalf2x16(vec2(v0, v1));
     }
+#endif
 }
 
 // Value RMSNorm without weights (rmsnorm.comp's 256-thread reduction) plus the
@@ -104,6 +203,12 @@ void value_task(uint x, uint outv, uint n, uint row_idx, uint ring_word) {
     float total = red8[0] + red8[1] + red8[2] + red8[3] + red8[4] + red8[5] + red8[6] + red8[7];
     float inv = 1.0 / sqrt(total / float(n) + uintBitsToFloat(p.eps_bits));
     uint obase = outv + row_idx * n;
+#ifdef KV_Q8_0
+    if (tid < n) sh_kv[tid] = f32_at(base + tid) * inv;
+    barrier();
+    if (tid < n) w[obase + tid] = floatBitsToUint(sh_kv[tid]);
+    store_q8_head(ring_word);
+#else
     if (tid < n / 2u) {
         uint d = 2u * tid;
         float v0 = f32_at(base + d) * inv;
@@ -112,6 +217,7 @@ void value_task(uint x, uint outv, uint n, uint row_idx, uint ring_word) {
         w[obase + d + 1u] = floatBitsToUint(v1);
         w[ring_word + tid] = packHalf2x16(vec2(v0, v1));
     }
+#endif
 }
 
 void main() {
@@ -121,18 +227,18 @@ void main() {
     uint ring = p.tau_off == 0u ? RING : 0u;
     uint pos = w[p.pos] + row;
     uint idx = ring > 0u ? pos % ring : pos;
-    uint kv_pos = p.kv_base + idx * N_KV;
+    uint kv_pos = p.kv_base + idx * KV_WORDS;
     if (task < N_HEAD) {
-        clip_task(p.qraw, p.qclip, p.qscale, HEAD_DIM, row * N_HEAD + task, N_HEAD, p.tau_off, p.qk_thr);
+        clip_task(p.qraw, p.qclip, p.qscale, HEAD_DIM, row * N_HEAD + task, N_HEAD, p.tau_off, p.qk_thr, p.tau_off != 0u ? 1u : 0u);
     } else if (task < N_HEAD + N_HEAD_KV) {
         uint kvh = task - N_HEAD;
-        key_task(p.kconv, p.kclip, HEAD_DIM, row * N_HEAD_KV + kvh, kv_pos + kvh * (HEAD_DIM / 2u), p.qk_thr);
+        key_task(p.kconv, p.kclip, HEAD_DIM, row * N_HEAD_KV + kvh, kv_pos + kvh * KV_HEAD_WORDS, p.qk_thr, p.tau_off != 0u ? 1u : 0u);
     } else if (task < N_HEAD + 2u * N_HEAD_KV) {
         uint kvh = task - N_HEAD - N_HEAD_KV;
         value_task(p.vconv, p.vnorm, HEAD_DIM, row * N_HEAD_KV + kvh,
-                   kv_pos + (N_KV / 2u) + kvh * (HEAD_DIM / 2u));
+                   kv_pos + KV_K_WORDS + kvh * KV_HEAD_WORDS);
     } else {
         uint head = task - N_HEAD - 2u * N_HEAD_KV;
-        clip_task(p.rraw, p.rclip, p.rscale, N_REL, row * N_HEAD + head, N_HEAD, p.tau_off, p.rel_thr);
+        clip_task(p.rraw, p.rclip, p.rscale, N_REL, row * N_HEAD + head, N_HEAD, p.tau_off, p.rel_thr, 0u);
     }
 }

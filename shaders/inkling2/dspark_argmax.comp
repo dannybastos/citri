@@ -1,0 +1,42 @@
+#version 460
+// Greedy argmax of base logits[slot] + markov bias (+ optional markov_w2
+// bias). The final logit softcap is monotonic, so it does not change the
+// argmax. One 256-thread workgroup; writes the winning token id to w[out].
+layout(local_size_x=256) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(push_constant) uniform P {
+    uint base, bias, wbias, out_ptr, slot_ptr, vocab, has_wbias;
+} p;
+#include "common.glsl"
+shared float sh_v[256];
+shared uint sh_i[256];
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint slot = w[p.slot_ptr];
+    uint base = p.base + slot * p.vocab;
+    float best_v = -3.4e38;
+    uint best_i = 0u;
+    for (uint j = tid; j < p.vocab; j += 256u) {
+        float v = f32_at(base + j) + f32_at(p.bias + j);
+        if (p.has_wbias != 0u) v += f32_at(p.wbias + j);
+        if (v > best_v) {
+            best_v = v;
+            best_i = j;
+        }
+    }
+    sh_v[tid] = best_v;
+    sh_i[tid] = best_i;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            float ov = sh_v[tid + s];
+            uint oi = sh_i[tid + s];
+            if (ov > sh_v[tid] || (ov == sh_v[tid] && oi < sh_i[tid])) {
+                sh_v[tid] = ov;
+                sh_i[tid] = oi;
+            }
+        }
+        barrier();
+    }
+    if (tid == 0u) w[p.out_ptr] = sh_i[0];
+}

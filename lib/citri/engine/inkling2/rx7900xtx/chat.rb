@@ -1,6 +1,7 @@
 require_relative 'base'
 require_relative 'sampling'
 require_relative 'template_json'
+require 'base64'
 require 'json'
 require 'securerandom'
 
@@ -25,6 +26,8 @@ class Citri::Engine::Inkling2::RX7900XTX
     Parsed = Struct.new(:reasoning_content, :content, :tool_calls, keyword_init: true)
 
     attr_reader :tools, :schemas
+    # The image references (image_url values) of the last prompt, in order.
+    attr_reader :images
 
     def initialize(messages, tools = [], choice: 'auto')
       raise ArgumentError, 'messages must be an array' unless messages.is_a?(Array)
@@ -34,10 +37,24 @@ class Citri::Engine::Inkling2::RX7900XTX
       @tools = normalize_tools(tools)
       @messages = messages.map { |message| normalize_message(message) }
       @schemas = @tools.to_h { |spec| [spec['name'], spec['parameters'].fetch('properties', {})] }
-      @images = 0
+      @images = []
     end
 
-    def has_images? = @images.positive?
+    def has_images? = @images.any?
+
+    # Images arrive inline as data URLs: the server fetches nothing.
+    def self.image_bytes(image)
+      url = image.is_a?(Hash) ? image['url'] : image
+      match = %r{\Adata:image/[\w.+-]+;base64,(.*)\z}m.match(url.to_s)
+      raise ArgumentError, 'expected an image as a base64 data URL' unless match
+      bytes = begin
+        Base64.strict_decode64(match[1])
+      rescue ArgumentError
+        raise ArgumentError, 'invalid base64 image data URL'
+      end
+      raise ArgumentError, 'empty image data URL' if bytes.empty?
+      bytes
+    end
 
     # The prompt for a Sampling (reasoning effort included).
     def prompt(sampling)
@@ -46,7 +63,7 @@ class Citri::Engine::Inkling2::RX7900XTX
 
     # appends nothing beyond what the GGUF template outputs for these messages.
     def render(reasoning_effort: nil)
-      @images = 0
+      @images = []
       out = +''
       unless @tools.empty?
         out << '<|message_system|>tool_declare<|content_xml|>'
@@ -228,7 +245,7 @@ class Citri::Engine::Inkling2::RX7900XTX
               out << header << TEXT << text << END_TAG
             elsif %w[image input_image image_url].include?(type)
               raise ArgumentError, 'Image content is only supported for user and tool messages' unless %w[user tool].include?(role)
-              @images += 1
+              @images << (part['image_url'] || part['url'])
               out << header << IMAGE << END_TAG
             elsif %w[audio input_audio audio_url].include?(type)
               raise ArgumentError, 'Inkling 2 does not accept audio input'

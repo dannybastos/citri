@@ -19,6 +19,13 @@ layout(push_constant) uniform P {
 #include "common.glsl"
 const uint BLOCK = 256u;
 const uint PART = 130u;   // [m][l][acc * head_dim]
+// KV layout selected at compile time (see kv_layout.rb): F16 1024 words/pos
+// (64 words per head) or Q8_0 576 words/pos (288 K + 288 V, 36 words/head).
+#ifdef KV_Q8_0
+const uint KV_WORDS = 576u, KV_K_WORDS = 288u, KV_HEAD_WORDS = 36u;
+#else
+const uint KV_WORDS = 1024u, KV_K_WORDS = 512u, KV_HEAD_WORDS = 64u;
+#endif
 shared float sh_q[128];
 shared float sh_acc[128];
 shared float sh_scores[256];
@@ -36,9 +43,14 @@ void main() {
     uint n_keys = p.ring_size > 0u ? min(pos + 1u, p.ring_size) : (pos + 1u);
     uint start = pos + 1u - n_keys;
     uint kvh = h / (p.n_head / p.n_head_kv);
-    uint words_per_pos = p.n_head_kv * p.head_dim;
+    uint words_per_pos = KV_WORDS;
+#ifndef KV_Q8_0
     uint kvh_word = (kvh * head_dim) >> 1;
-    uint vkh_word = (words_per_pos >> 1) + kvh_word;
+    uint vkh_word = KV_K_WORDS + kvh_word;
+#else
+    uint kvh_word = kvh * KV_HEAD_WORDS;
+    uint vkh_word = KV_K_WORDS + kvh * KV_HEAD_WORDS;
+#endif
     uint qbase = p.q + (row * p.n_head + h) * head_dim;
     uint rbase = p.rcur + (row * p.n_head + h) * p.n_rel;
     float sink = f32_at(p.sinks + row * p.n_head + h);
@@ -70,6 +82,15 @@ void main() {
             uint keypos = start + kb + jc;
             uint idx = p.ring_size > 0u ? (keypos & ring_mask) : keypos;
             uint kword = p.kv_base + idx * words_per_pos + kvh_word;
+#ifdef KV_Q8_0
+            float dot = 0.0;
+            if (gl < 4u) {
+                uint blk = gl;
+                for (uint i = 0u; i < 32u; ++i)
+                    dot += sh_q[blk * 32u + i] * q8_value(kword, blk * 32u + i);
+            }
+            dot = subgroupClusteredAdd(dot, 8);
+#else
             float dot = 0.0;
             for (uint t = 0u; t < 8u; ++t) {
                 uint wi = t * 8u + gl;
@@ -78,6 +99,7 @@ void main() {
                 dot += sh_q[2u * wi + 1u] * hv.y;
             }
             dot = subgroupClusteredAdd(dot, 8);
+#endif
             // Relative bias: the 16 terms are split over the 8 lanes of the key
             // (2 each) and clustered-summed (was 16 serial terms in one lane,
             // reading the head's bias from global every time).
@@ -121,6 +143,18 @@ void main() {
         // Two accumulators (even/odd keys) break the serial dependency chain of
         // the value sum; the ring index is masked (power of two) instead of a
         // modulo and the invariant base is hoisted out of the key loop.
+#ifdef KV_Q8_0
+        for (uint d = tid; d < head_dim; d += 64u) {
+            float acc = sh_acc[d] * alpha;
+            for (uint j = 0u; j < nb; ++j) {
+                uint k0 = start + kb + j;
+                uint i0 = p.ring_size > 0u ? (k0 & ring_mask) : k0;
+                uint vbase = p.kv_base + i0 * words_per_pos + vkh_word;
+                acc += sh_probs[j] * q8_value(vbase, d);
+            }
+            sh_acc[d] = acc;
+        }
+#else
         for (uint d = tid; d < head_dim; d += 64u) {
             bool odd = (d & 1u) != 0u;
             uint vbase = p.kv_base + vkh_word + (d >> 1);
@@ -145,6 +179,7 @@ void main() {
             }
             sh_acc[d] = acc0 + acc1;
         }
+#endif
         barrier();
         m = new_m;
     }
